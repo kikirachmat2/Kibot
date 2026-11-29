@@ -18,6 +18,16 @@ from typing import Optional
 from storage.models import SCHEMA_SQL
 
 
+class _AutoCloseConnection(sqlite3.Connection):
+    """Connection whose `with` block commits/rolls back AND closes (prevents fd leaks)."""
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 class Database:
     def __init__(self, db_path: str = "data/kibot_v3.db"):
         self.db_path = db_path
@@ -30,7 +40,7 @@ class Database:
             os.makedirs(dir_name, exist_ok=True)
 
     def get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = sqlite3.connect(self.db_path, timeout=30.0, factory=_AutoCloseConnection)
         conn.row_factory = sqlite3.Row
         # Enable WAL mode for high concurrency read/write
         conn.execute("PRAGMA journal_mode=WAL;")
