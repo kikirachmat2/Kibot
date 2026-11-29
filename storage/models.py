@@ -71,8 +71,41 @@ CREATE TABLE IF NOT EXISTS open_orders (
     expires_at DATETIME
 );
 
+CREATE TABLE IF NOT EXISTS satellite_positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pair TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'BUY_PENDING',
+    is_paper INTEGER NOT NULL DEFAULT 1,
+    buy_order_id TEXT,
+    tp_order_id TEXT,
+    tp_tranche_b_active INTEGER NOT NULL DEFAULT 0,
+    tp_tranche_b_qty REAL NOT NULL DEFAULT 0.0,
+    tranche_b_peak_price REAL NOT NULL DEFAULT 0.0,
+    entry_price REAL NOT NULL,
+    qty REAL NOT NULL,
+    notional_idr REAL NOT NULL,
+    buy_fee_idr REAL NOT NULL DEFAULT 0.0,
+    total_cost_idr REAL NOT NULL,
+    tp_price REAL NOT NULL,
+    be_price REAL NOT NULL,
+    exit_price REAL,
+    sell_fee_idr REAL DEFAULT 0.0,
+    net_proceeds_idr REAL DEFAULT 0.0,
+    net_profit_idr REAL DEFAULT 0.0,
+    core_split_idr REAL DEFAULT 0.0,
+    sat_split_idr REAL DEFAULT 0.0,
+    buy_expires_at DATETIME,
+    filled_at DATETIME,
+    closed_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_transactions_timestamp ON transactions(timestamp);
 CREATE INDEX IF NOT EXISTS idx_snapshots_timestamp ON portfolio_snapshots(timestamp);
 CREATE INDEX IF NOT EXISTS idx_open_orders_status ON open_orders(status);
+CREATE INDEX IF NOT EXISTS idx_sat_pos_status ON satellite_positions(status);
+CREATE INDEX IF NOT EXISTS idx_sat_pos_pair ON satellite_positions(pair, status);
 """

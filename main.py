@@ -54,7 +54,11 @@ class KiBotV3Orchestrator:
         self.reporter = TelegramReporter(bot_token, chat_id)
         self.indodax_client = indodax_client or IndodaxClient()
         from core.event_detector import EventDetector
+        from core.satellite_swing import SatelliteSwingHarvester
         self.event_detector = EventDetector(self.db)
+        self.satellite = SatelliteSwingHarvester(
+            self.db, self.indodax_client, self.reporter, self.event_detector, self.settings, paper_mode=self.paper_mode
+        )
         self._last_balance_snapshot: Dict[str, float] = self._load_last_balance_snapshot()
 
         # Real-time price cache (60s TTL)
@@ -268,10 +272,13 @@ class KiBotV3Orchestrator:
                             order_type="MARKET"
                         )
 
-                        # Extract real executed values if returned by API or fallback to calculated
-                        actual_price = float(api_res.get("price", est_price) or est_price)
-                        actual_amount = float(api_res.get("executed_quantity", api_res.get("quantity", est_crypto_amount)) or est_crypto_amount)
-                        actual_fee = float(api_res.get("fee", fee_idr) or fee_idr)
+                        # Extract real executed values if returned by API (> 0) or fallback to calculated
+                        _raw_p = float(api_res.get("price") or 0.0)
+                        _raw_q = float(api_res.get("executedQty") or api_res.get("executed_quantity") or api_res.get("quantity") or 0.0)
+                        _raw_f = float(api_res.get("fee") or 0.0)
+                        actual_price = _raw_p if _raw_p > 0 else est_price
+                        actual_amount = _raw_q if _raw_q > 0 else est_crypto_amount
+                        actual_fee = _raw_f if _raw_f > 0 else fee_idr
 
                         self.portfolio.record_trade(
                             pair=pair_name,
@@ -1179,13 +1186,6 @@ class KiBotV3Orchestrator:
                         continue
                     current_bal = await self.indodax_client.get_balance()
 
-                # Record successful balance poll timestamp
-                self.last_poll_ts = time.time()
-                if self.consecutive_poll_failures > 0:
-                    print(f"✅ Balance Poller recovered after {self.consecutive_poll_failures} failures.", flush=True)
-                self.consecutive_poll_failures = 0
-                self.first_poll_failure_ts = None
-
                 if self._last_balance_snapshot:
                     events = self.event_detector.detect_events(
                         current_balances=current_bal,
@@ -1201,6 +1201,8 @@ class KiBotV3Orchestrator:
                             # Auto-execute topup via unified method
                             res = await self._execute_topup_deployment(ev.amount)
                             if res["success"]:
+                                if not self.paper_mode:
+                                    current_bal = await self.indodax_client.get_balance()
                                 reply_lines = [
                                     f"✅ <b>TOPUP TERDETEKSI & TERDEPLOY</b> ({'PAPER' if self.paper_mode else 'LIVE'})",
                                     f"• Nilai Topup: Rp {ev.amount:,.0f}",
@@ -1236,15 +1238,20 @@ class KiBotV3Orchestrator:
                             await self.reporter.send_message(alert)
 
                 import html as _html
-                # Autonomous Idle-Cash Deployment (when IDR sits idle >= MIN_TOPUP_IDR, 6h cooldown)
+                # Autonomous Idle-Cash Deployment (when free IDR >= MIN_TOPUP_IDR, 6h cooldown, F&G < 70)
                 if not self.paper_mode:
-                    curr_idr = float(current_bal.get("idr", 0.0) or 0.0)
+                    detailed_bal = await self.indodax_client.get_detailed_balance()
+                    free_idr = float((detailed_bal.get("idr") or {}).get("free", 0.0) or 0.0)
+                    sat_reserved = self.satellite.get_reserved_idr() if hasattr(self, "satellite") else 0.0
+                    curr_idr = max(0.0, free_idr - sat_reserved)
                     last_idle_ts = float(getattr(self, "_last_idle_deploy_ts", 0.0) or 0.0)
                     if last_idle_ts == 0.0 and hasattr(self.db, "get_state"):
                         last_idle_ts = float(self.db.get_state("last_idle_deploy_ts", "0") or "0")
+                    fg_now = self.fetch_fear_and_greed_score()
                     if (
                         curr_idr >= float(self.settings.MIN_TOPUP_IDR)
                         and (time.time() - last_idle_ts) >= 21600.0
+                        and fg_now < 70
                         and not is_system_paused()
                     ):
                         deploy_amt = min(curr_idr, float(self.settings.MAX_SINGLE_TRADE_IDR))
@@ -1281,13 +1288,32 @@ class KiBotV3Orchestrator:
                             lines = ["💰 <b>AUTO PROFIT-TAKE (LIVE)</b>"]
                             for s in pt["executed_sells"]:
                                 if isinstance(s, dict):
-                                    lines.append(f"• {s.get('asset','?')}: {s.get('amount',0)} @ Rp {float(s.get('price',0)):,.0f} (Est. Rp {float(s.get('idr_value',0)):,.0f})")
+                                    lines.append(f"• {s.get('asset','?')}: {s.get('amount_sold', s.get('amount', 0))} @ Rp {float(s.get('price',0)):,.0f} (Net Rp {float(s.get('net_idr', s.get('idr_value', 0))):,.0f})")
                                 else:
                                     lines.append(str(s))
                             await self.reporter.send_message("\n".join(lines))
 
+                if hasattr(self, "satellite") and getattr(self.settings, "SATELLITE_ENABLED", True):
+                    prices_sat = self.get_current_prices(["BTC", "ETH", "USDT"])
+                    total_eq_sat = self.portfolio.get_nav(prices_sat)
+                    fg_sat = self.fetch_fear_and_greed_score()
+                    await self.satellite.run_cycle(
+                        total_equity_idr=total_eq_sat,
+                        fng_score=fg_sat,
+                        core_deploy_callback=self._execute_topup_deployment,
+                    )
+                    if not self.paper_mode:
+                        current_bal = await self.indodax_client.get_balance()
+
                 self._last_balance_snapshot = dict(current_bal)
                 self._save_last_balance_snapshot(self._last_balance_snapshot)
+
+                # Record successful balance poll ONLY after full cycle + snapshot save succeeds
+                self.last_poll_ts = time.time()
+                if self.consecutive_poll_failures > 0:
+                    print(f"✅ Balance Poller recovered after {self.consecutive_poll_failures} failures.", flush=True)
+                self.consecutive_poll_failures = 0
+                self.first_poll_failure_ts = None
             except Exception as e:
                 self.consecutive_poll_failures += 1
                 now = time.time()
@@ -1449,7 +1475,7 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
 
     load_dotenv()
-    db_file = os.getenv("KIBOT_DB_PATH", "kibot_v3.db")
+    db_file = os.getenv("KIBOT_DB_PATH") or os.getenv("DB_PATH") or "kibot_v3.db"
     paper_env = os.getenv("PAPER_MODE")
     if paper_env is not None:
         paper = paper_env.lower() == "true"

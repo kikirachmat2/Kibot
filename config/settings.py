@@ -25,7 +25,10 @@ class Settings(BaseModel):
     PAPER_MODE: bool = Field(default=True, description="Run in paper trading simulation mode")
     
     # Storage
-    DB_PATH: str = Field(default="data/kibot_v3.db", description="Path to SQLite database")
+    DB_PATH: str = Field(
+        default_factory=lambda: os.getenv("KIBOT_DB_PATH") or os.getenv("DB_PATH") or "data/kibot_v3.db",
+        description="Path to SQLite database",
+    )
     
     # Core Strategy Allocation Targets (70% BTC / 30% ETH)
     TARGET_ALLOCATION: Dict[str, float] = Field(
@@ -55,6 +58,31 @@ class Settings(BaseModel):
         default_factory=lambda: float(os.getenv("MIN_TOPUP_IDR", "25000.0")),
         description="Minimum IDR topup amount"
     )
+
+    # Backup Satellite Micro-Swing Harvester (15% sleeve, Maker-Maker fee-positive)
+    SATELLITE_ENABLED: bool = Field(
+        default_factory=lambda: os.getenv("SATELLITE_ENABLED", "true").lower() == "true"
+    )
+    SATELLITE_ALLOC_PCT: float = Field(
+        default_factory=lambda: min(0.20, max(0.05, float(os.getenv("SATELLITE_ALLOC_PCT", "0.15"))))
+    )
+    SATELLITE_MIN_TRADE_IDR: float = Field(
+        default_factory=lambda: float(os.getenv("SATELLITE_MIN_TRADE_IDR", "30000.0"))
+    )
+    SATELLITE_MAX_TRADE_IDR: float = Field(
+        default_factory=lambda: float(os.getenv("SATELLITE_MAX_TRADE_IDR", "500000.0"))
+    )
+    SATELLITE_TP_PCT: float = Field(default=0.045)
+    SATELLITE_BE_PCT: float = Field(default=0.007)
+    SATELLITE_DIP_MIN_PCT: float = Field(default=0.025)
+    SATELLITE_DIP_MAX_PCT: float = Field(default=0.065)
+    SATELLITE_MAX_RANGE_POS: float = Field(default=0.30)
+    SATELLITE_BE_DAYS: int = Field(default=14)
+    SATELLITE_BUY_TTL_HOURS: int = Field(default=6)
+    SATELLITE_CORE_PROFIT_SPLIT: float = Field(default=0.50)
+    SATELLITE_MIN_VOL_BILLIONS: float = Field(default=2.0)
+    SATELLITE_MAX_SPREAD_PCT: float = Field(default=0.30)
+    SATELLITE_ALLOWED_PAIRS: tuple = ("ETH_IDR", "SOL_IDR", "XRP_IDR", "BTC_IDR")
 
 
 settings = Settings()

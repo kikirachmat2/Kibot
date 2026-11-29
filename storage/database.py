@@ -65,11 +65,11 @@ class Database:
             )
             conn.commit()
 
-    def get_state(self, key: str) -> Optional[str]:
+    def get_state(self, key: str, default: Optional[str] = None) -> Optional[str]:
         """Retrieve a value by key from system_state table."""
         with self.get_connection() as conn:
             row = conn.execute(
                 "SELECT value FROM system_state WHERE key = ?;",
                 (key,)
             ).fetchone()
-            return row["value"] if row else None
+            return row["value"] if row else default

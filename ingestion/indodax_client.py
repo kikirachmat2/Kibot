@@ -111,6 +111,83 @@ class IndodaxClient:
             return balances
 
     @staticmethod
+    def snap_price(price: float, precision: int = 1, round_down: bool = True) -> float:
+        prec = max(1, int(precision or 1))
+        if round_down:
+            return float((int(price) // prec) * prec)
+        return float(((int(price) + prec - 1) // prec) * prec)
+
+    async def get_detailed_balance(self) -> Dict[str, Dict[str, float]]:
+        """Returns {asset: {'free': float, 'locked': float, 'total': float}}."""
+        if not self.api_key or not self.secret_key:
+            raise ValueError("Missing Indodax API credentials.")
+        timestamp = int(time.time() * 1000)
+        params = {"timestamp": timestamp, "recvWindow": 5000}
+        query_string = urllib.parse.urlencode(params)
+        signature = self._sign(query_string)
+        url = f"{self.BASE_URL}/api/v2/account?{query_string}"
+        headers = {"X-API-KEY": self.api_key, "Sign": signature}
+        session = await self._get_session()
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                text = await resp.text()
+                raise RuntimeError(f"Indodax API error (HTTP {resp.status}): {text}")
+            res = await resp.json()
+            out: Dict[str, Dict[str, float]] = {}
+            for item in res.get("balances", []):
+                asset = item.get("asset", "").lower()
+                f = float(item.get("free", 0.0) or 0.0)
+                l = float(item.get("locked", 0.0) or 0.0)
+                out[asset] = {"free": f, "locked": l, "total": f + l}
+            return out
+
+    async def get_order_status(self, pair: str, order_id: str) -> Dict[str, Any]:
+        """Queries GET /api/v2/order for exact fill/status verification."""
+        if not self.api_key or not self.secret_key:
+            raise ValueError("Missing Indodax API credentials.")
+        symbol = pair.lower().replace("_", "")
+        timestamp = int(time.time() * 1000)
+        params = {"symbol": symbol, "orderId": str(order_id), "timestamp": timestamp, "recvWindow": 5000}
+        query_string = urllib.parse.urlencode(params)
+        signature = self._sign(query_string)
+        url = f"{self.BASE_URL}/api/v2/order?{query_string}"
+        headers = {"X-API-KEY": self.api_key, "Sign": signature}
+        session = await self._get_session()
+        async with session.get(url, headers=headers) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise RuntimeError(f"Indodax get_order error (HTTP {resp.status}): {text}")
+            return json.loads(text)
+
+    async def get_summaries(self) -> Dict[str, Any]:
+        session = await self._get_session()
+        async with session.get(f"{self.BASE_URL}/api/summaries") as resp:
+            if resp.status != 200:
+                return {}
+            return await resp.json()
+
+    async def get_pair_rules(self) -> Dict[str, Dict[str, Any]]:
+        now = time.time()
+        if hasattr(self, "_pair_rules_cache") and (now - getattr(self, "_pair_rules_ts", 0.0)) < 3600:
+            return self._pair_rules_cache
+        session = await self._get_session()
+        async with session.get(f"{self.BASE_URL}/api/pairs") as resp:
+            if resp.status != 200:
+                return getattr(self, "_pair_rules_cache", {})
+            rows = await resp.json()
+            rules = {}
+            for r in rows if isinstance(rows, list) else []:
+                pid = str(r.get("id") or "").lower()
+                if pid:
+                    rules[pid] = {
+                        "price_precision": int(r.get("price_precision") or 1),
+                        "trade_min_base_currency": float(r.get("trade_min_base_currency") or 10000.0),
+                    }
+            self._pair_rules_cache = rules
+            self._pair_rules_ts = now
+            return rules
+
+    @staticmethod
     def _fmt_qty(val: float) -> str:
         s = f"{float(val):.8f}".rstrip("0").rstrip(".")
         return s or "0"
