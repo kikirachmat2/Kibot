@@ -51,6 +51,16 @@ def get_target_weights() -> Tuple[float, float]:
     return 0.70, 0.30
 
 
+def get_regime_weights(regime: str, fng_score: int = None) -> Tuple[float, float]:
+    """Returns (BTC, ETH) Core weights for a given market regime."""
+    reg = str(regime or "NEUTRAL").upper()
+    if reg == "BULLISH_MOMENTUM" or (fng_score is not None and fng_score >= 60 and reg not in ("BEARISH", "EXTREME_FEAR")):
+        return 0.60, 0.40
+    if reg in ("BEARISH", "EXTREME_FEAR") or (fng_score is not None and fng_score <= 30):
+        return 0.85, 0.15
+    return 0.70, 0.30
+
+
 def allocate(topup_amount_idr: float) -> Dict[str, float]:
     if topup_amount_idr <= 0:
         return {"BTC": 0.0, "ETH": 0.0}

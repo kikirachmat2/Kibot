@@ -232,6 +232,7 @@ def test_price_freshness_check_task3(tmp_path):
         import time
         orch._price_cache = {"BTC": 1_400_000_000.0, "ETH": 50_000_000.0}
         orch._price_cache_ts = time.time() - 650.0  # 650s old!
+        orch.get_current_prices = lambda assets=None: dict(orch._price_cache)
 
         res = await orch._execute_topup_deployment(500_000.0)
         assert res["success"] is False

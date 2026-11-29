@@ -43,22 +43,24 @@ class PortfolioTracker:
         amount: float,
         fee: float,
         fee_asset: str,
-        is_paper: bool = True
+        is_paper: bool = True,
+        order_type: str = "LIMIT"
     ):
         """
         Record an executed buy/sell trade and update position cost basis.
         """
         base_asset = pair.upper().replace("_IDR", "").replace("IDR", "")
         side = side.upper()
+        otype = str(order_type or "LIMIT").upper()
 
         with self.db.get_connection() as conn:
             # 1. Insert into transactions
             conn.execute(
                 """
                 INSERT INTO transactions (pair, side, order_type, price, amount, fee, fee_asset, is_paper)
-                VALUES (?, ?, 'LIMIT', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (pair, side, price, amount, fee, fee_asset, 1 if is_paper else 0)
+                (pair, side, otype, price, amount, fee, fee_asset, 1 if is_paper else 0)
             )
 
             # 2. Update position
@@ -256,8 +258,8 @@ class PortfolioTracker:
             "regime_phase": regime_phase
         }
 
-    def deposit_cash(self, amount: float):
-        """Adds IDR cash deposit and registers event."""
+    def deposit_cash(self, amount: float, record_event: bool = True):
+        """Adds IDR cash deposit and optionally registers event."""
         with self.db.get_connection() as conn:
             conn.execute(
                 """
@@ -270,13 +272,14 @@ class PortfolioTracker:
                 """,
                 (amount, amount)
             )
-            conn.execute(
-                "INSERT INTO events (event_type, asset, amount, metadata_json) VALUES ('manual_topup', 'IDR', ?, '{}')",
-                (amount,)
-            )
+            if record_event:
+                conn.execute(
+                    "INSERT INTO events (event_type, asset, amount, metadata_json) VALUES ('manual_topup', 'IDR', ?, '{}')",
+                    (amount,)
+                )
             conn.commit()
 
-    def withdraw_cash(self, amount: float) -> bool:
+    def withdraw_cash(self, amount: float, record_event: bool = True) -> bool:
         """Withdraws IDR cash if balance is sufficient."""
         pos = self.get_position("IDR")
         curr_cash = pos.amount if pos else 0.0
@@ -294,10 +297,11 @@ class PortfolioTracker:
                 """,
                 (amount, amount)
             )
-            conn.execute(
-                "INSERT INTO events (event_type, asset, amount, metadata_json) VALUES ('manual_withdraw', 'IDR', ?, '{}')",
-                (amount,)
-            )
+            if record_event:
+                conn.execute(
+                    "INSERT INTO events (event_type, asset, amount, metadata_json) VALUES ('manual_withdraw', 'IDR', ?, '{}')",
+                    (amount,)
+                )
             conn.commit()
         return True
 

@@ -98,8 +98,81 @@ CREATE TABLE IF NOT EXISTS satellite_positions (
     buy_expires_at DATETIME,
     filled_at DATETIME,
     closed_at DATETIME,
+    strategy_name TEXT NOT NULL DEFAULT 'DIP_MEAN_REVERSION',
+    be_ratcheted INTEGER NOT NULL DEFAULT 0,
+    is_shadow INTEGER NOT NULL DEFAULT 0,
+    regime_at_entry TEXT,
+    range_pos_at_entry REAL,
+    be_days INTEGER NOT NULL DEFAULT 14,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS indodax_coin_knowledge (
+    pair TEXT PRIMARY KEY,
+    ticker_id TEXT NOT NULL,
+    compact_id TEXT NOT NULL,
+    base_asset TEXT NOT NULL,
+    price_precision REAL NOT NULL DEFAULT 1.0,
+    quantity_increment REAL NOT NULL DEFAULT 1e-8,
+    trade_min_base_currency REAL NOT NULL DEFAULT 10000.0,
+    trade_min_traded_currency REAL NOT NULL DEFAULT 0.0,
+    last_price_idr REAL NOT NULL DEFAULT 0.0,
+    best_bid_idr REAL NOT NULL DEFAULT 0.0,
+    best_ask_idr REAL NOT NULL DEFAULT 0.0,
+    high_24h_idr REAL NOT NULL DEFAULT 0.0,
+    low_24h_idr REAL NOT NULL DEFAULT 0.0,
+    vol_24h_idr REAL NOT NULL DEFAULT 0.0,
+    spread_pct REAL NOT NULL DEFAULT 999.0,
+    range_24h_pct REAL NOT NULL DEFAULT 0.0,
+    change_24h_pct REAL NOT NULL DEFAULT 0.0,
+    change_7d_pct REAL NOT NULL DEFAULT 0.0,
+    range_position REAL NOT NULL DEFAULT 0.5,
+    pullback_from_high_pct REAL NOT NULL DEFAULT 0.0,
+    liquidity_tier TEXT NOT NULL DEFAULT 'BLOCKED_ILLIQUID',
+    is_stablecoin INTEGER NOT NULL DEFAULT 0,
+    is_maintenance INTEGER NOT NULL DEFAULT 0,
+    historical_wins INTEGER NOT NULL DEFAULT 0,
+    historical_losses INTEGER NOT NULL DEFAULT 0,
+    historical_win_rate REAL NOT NULL DEFAULT 0.5,
+    avg_net_roi_pct REAL NOT NULL DEFAULT 0.0,
+    consecutive_losses INTEGER NOT NULL DEFAULT 0,
+    news_mentions INTEGER NOT NULL DEFAULT 0,
+    news_sentiment_score REAL NOT NULL DEFAULT 0.0,
+    eligibility_tags_json TEXT NOT NULL DEFAULT '[]',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS strategy_sandbox (
+    strategy_id TEXT PRIMARY KEY,
+    spec_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SHADOW_TRIAL',
+    rejection_reason TEXT,
+    shadow_trades INTEGER NOT NULL DEFAULT 0,
+    shadow_wins INTEGER NOT NULL DEFAULT 0,
+    shadow_net_profit_idr REAL NOT NULL DEFAULT 0.0,
+    shadow_net_roi_pct REAL NOT NULL DEFAULT 0.0,
+    live_trades INTEGER NOT NULL DEFAULT 0,
+    live_wins INTEGER NOT NULL DEFAULT 0,
+    live_net_profit_idr REAL NOT NULL DEFAULT 0.0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    promoted_at DATETIME,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS kpi_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kpi_grade TEXT NOT NULL,
+    total_equity_idr REAL NOT NULL DEFAULT 0.0,
+    realized_net_profit_idr REAL NOT NULL DEFAULT 0.0,
+    win_rate_pct REAL NOT NULL DEFAULT 0.0,
+    fee_to_gross_profit_ratio REAL NOT NULL DEFAULT 0.0,
+    max_drawdown_pct REAL NOT NULL DEFAULT 0.0,
+    active_strategy_name TEXT,
+    coins_scanned_count INTEGER NOT NULL DEFAULT 0,
+    breaches_json TEXT NOT NULL DEFAULT '[]',
+    snapshot_json TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
@@ -108,4 +181,5 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_timestamp ON portfolio_snapshots(timest
 CREATE INDEX IF NOT EXISTS idx_open_orders_status ON open_orders(status);
 CREATE INDEX IF NOT EXISTS idx_sat_pos_status ON satellite_positions(status);
 CREATE INDEX IF NOT EXISTS idx_sat_pos_pair ON satellite_positions(pair, status);
+CREATE INDEX IF NOT EXISTS idx_coin_tier ON indodax_coin_knowledge(liquidity_tier, vol_24h_idr DESC);
 """

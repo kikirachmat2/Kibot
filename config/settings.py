@@ -84,5 +84,21 @@ class Settings(BaseModel):
     SATELLITE_MAX_SPREAD_PCT: float = Field(default=0.30)
     SATELLITE_ALLOWED_PAIRS: tuple = ("ETH_IDR", "SOL_IDR", "XRP_IDR", "BTC_IDR")
 
+    # Profit-take reserve & full-Indodax scanner / sandbox settings
+    PROFIT_TAKE_RESERVE_RELEASE_FNG: int = Field(default=45)
+    PROFIT_TAKE_RESERVE_RELEASE_DROP_PCT: float = Field(default=-8.0)
+    SCANNER_REFRESH_SEC: int = Field(default=900)
+    SANDBOX_MAX_CAPITAL_PCT: float = Field(default=0.05)
+    SANDBOX_MIN_GROSS_TP_PCT: float = Field(default=0.035)
+    SANDBOX_MIN_VOL_IDR: float = Field(default=2_000_000_000.0)
+    SANDBOX_MAX_SPREAD_PCT: float = Field(default=0.30)
+    SANDBOX_SHADOW_MIN_TRADES: int = Field(default=3)
+    SATELLITE_STRATEGY_CONFIG: dict = Field(default_factory=lambda: {
+        "DIP_MEAN_REVERSION": {"tp_pct": 0.045, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
+        "MOMENTUM_PULLBACK": {"tp_pct": 0.055, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
+        "RANGE_GRID_HARVESTER": {"tp_pct": 0.038, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
+        "CAPITULATION_SNIPER": {"tp_pct": 0.065, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
+    })
+
 
 settings = Settings()

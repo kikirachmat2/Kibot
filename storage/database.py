@@ -41,6 +41,19 @@ class Database:
     def init_db(self):
         with self.get_connection() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Idempotent column migrations for existing production DBs
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(satellite_positions)").fetchall()}
+            migrations = [
+                ("strategy_name", "TEXT NOT NULL DEFAULT 'DIP_MEAN_REVERSION'"),
+                ("be_ratcheted", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_shadow", "INTEGER NOT NULL DEFAULT 0"),
+                ("regime_at_entry", "TEXT"),
+                ("range_pos_at_entry", "REAL"),
+                ("be_days", "INTEGER NOT NULL DEFAULT 14"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE satellite_positions ADD COLUMN {col_name} {col_def};")
             conn.commit()
 
     def is_wal_enabled(self) -> bool:

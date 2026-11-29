@@ -54,10 +54,28 @@ class KiBotV3Orchestrator:
         self.reporter = TelegramReporter(bot_token, chat_id)
         self.indodax_client = indodax_client or IndodaxClient()
         from core.event_detector import EventDetector
-        from core.satellite_swing import SatelliteSwingHarvester
+        from core.satellite_swing import SatelliteSwingManager
         self.event_detector = EventDetector(self.db)
-        self.satellite = SatelliteSwingHarvester(
-            self.db, self.indodax_client, self.reporter, self.event_detector, self.settings, paper_mode=self.paper_mode
+        self.market_kb = None
+        self.strategy_router = None
+        self.kpi_tracker = None
+        try:
+            from core.market_knowledge import MarketKnowledgeBase
+            from core.strategy_router import StrategyRouter
+            from core.kpi_tracker import KPITracker
+            self.market_kb = MarketKnowledgeBase(self.db)
+            self.strategy_router = StrategyRouter(self.db, self.market_kb, self.settings)
+            self.kpi_tracker = KPITracker(self.db, self.portfolio, self.market_kb, self.strategy_router)
+        except Exception:
+            pass
+        self.satellite = SatelliteSwingManager(
+            self.db,
+            self.portfolio,
+            self.indodax_client,
+            self.reporter,
+            paper_mode=self.paper_mode,
+            market_kb=self.market_kb,
+            strategy_router=self.strategy_router,
         )
         self._last_balance_snapshot: Dict[str, float] = self._load_last_balance_snapshot()
 
@@ -222,7 +240,7 @@ class KiBotV3Orchestrator:
                 "guardrail_breached": "STALE_PRICES"
             }
 
-        deployable_idr = round(amount_idr * 0.99, 0)
+        deployable_idr = float(amount_idr)
         deploy_breakdown = allocate(deployable_idr)
         if any(0 < v < 25_000.0 for v in deploy_breakdown.values()):
             deploy_breakdown = {"BTC": deployable_idr}
@@ -231,6 +249,7 @@ class KiBotV3Orchestrator:
 
         executed_summary: List[str] = []
         errors: List[str] = []
+        actual_spent_idr: float = 0.0
 
         # Tell event_detector that bot is executing a trade so balance deltas don't get misdetected
         self.event_detector.set_trade_happened(True)
@@ -257,8 +276,10 @@ class KiBotV3Orchestrator:
                         amount=est_crypto_amount,
                         fee=fee_idr,
                         fee_asset="IDR",
-                        is_paper=True
+                        is_paper=True,
+                        order_type="MARKET",
                     )
+                    actual_spent_idr += target_idr
                     executed_summary.append(
                         f"• {asset}: Rp {target_idr:,.0f} ({est_crypto_amount:.8f} @ Rp {est_price:,.0f}) [SIMULASI]"
                     )
@@ -287,8 +308,10 @@ class KiBotV3Orchestrator:
                             amount=actual_amount,
                             fee=actual_fee,
                             fee_asset="IDR",
-                            is_paper=False
+                            is_paper=False,
+                            order_type="MARKET",
                         )
+                        actual_spent_idr += target_idr
                         executed_summary.append(
                             f"• {asset}: Rp {target_idr:,.0f} ({actual_amount:.8f} @ Rp {actual_price:,.0f}) [LIVE ID: {api_res.get('orderId', 'OK')}]"
                         )
@@ -300,8 +323,9 @@ class KiBotV3Orchestrator:
                             await self.reporter.send_message(f"🚨 <b>KESALAHAN EKSEKUSI LIVE BUY:</b>\n{error_msg}")
                         # Strict: Do NOT record_trade if API call failed!
 
-            # Deduct deployed IDR from portfolio cash
-            self.portfolio.withdraw_cash(amount_idr)
+            # Deduct only actually deployed IDR from portfolio cash (not on failed orders)
+            if actual_spent_idr > 0:
+                self.portfolio.withdraw_cash(actual_spent_idr, record_event=False)
         finally:
             self.event_detector.set_trade_happened(False)
 
@@ -380,7 +404,7 @@ class KiBotV3Orchestrator:
             }
 
         prices = self.get_current_prices(["BTC", "ETH"])
-        deployable_idr = round(amount_idr * 0.99, 0)
+        deployable_idr = float(amount_idr)
         deploy_breakdown = allocate(deployable_idr)
         if any(0 < v < 25_000.0 for v in deploy_breakdown.values()):
             deploy_breakdown = {"BTC": deployable_idr}
@@ -388,6 +412,7 @@ class KiBotV3Orchestrator:
 
         executed_summary: List[str] = []
         errors: List[str] = []
+        actual_spent_idr: float = 0.0
         expires_at = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
 
         self.event_detector.set_trade_happened(True)
@@ -429,6 +454,7 @@ class KiBotV3Orchestrator:
                         fee_asset="IDR",
                         is_paper=True
                     )
+                    actual_spent_idr += target_idr
                     executed_summary.append(
                         f"• {asset}: Rp {target_idr:,.0f} ({est_crypto_amount:.8f} @ Limit Rp {limit_price:,.0f} [-{discount_pct*100:.1f}%]) [MAKER SIMULASI | Hemat Fee: Rp {alpha_saved_idr:,.0f}]"
                     )
@@ -452,6 +478,7 @@ class KiBotV3Orchestrator:
                             order_id=order_id,
                             is_paper=False
                         )
+                        actual_spent_idr += target_idr
                         executed_summary.append(
                             f"• {asset}: Rp {target_idr:,.0f} ({est_crypto_amount:.8f} @ Limit Rp {limit_price:,.0f} [-{discount_pct*100:.1f}%]) [LIVE ORDER ID: {order_id} | Maker Fee 0.11%]"
                         )
@@ -460,7 +487,8 @@ class KiBotV3Orchestrator:
                         print(f"❌ {error_msg}", flush=True)
                         errors.append(error_msg)
 
-            self.portfolio.withdraw_cash(amount_idr)
+            if actual_spent_idr > 0:
+                self.portfolio.withdraw_cash(actual_spent_idr, record_event=False)
         finally:
             self.event_detector.set_trade_happened(False)
 
@@ -530,6 +558,32 @@ class KiBotV3Orchestrator:
 
                     order_success = True
                     if not order["is_paper"]:
+                        try:
+                            ost = await self.indodax_client.get_order_status(pair, order["order_id"])
+                            if str(ost.get("status") or "").upper() in ("FILLED", "CLOSED"):
+                                fill_p = float(ost.get("price") or order["price"] or mkt_price)
+                                fill_q = float(ost.get("executedQty") or ost.get("origQty") or order["amount"])
+                                self.portfolio.record_trade(
+                                    pair=pair,
+                                    side="BUY",
+                                    price=fill_p,
+                                    amount=fill_q,
+                                    fee=round(order["amount_idr"] * (IDR_BUY_FEES.maker_pct / 100.0), 2),
+                                    fee_asset="IDR",
+                                    is_paper=False,
+                                    order_type="LIMIT",
+                                )
+                                self.portfolio.update_open_order_status(order["id"], "FILLED")
+                                expired_results.append({
+                                    "order_id": order["order_id"],
+                                    "asset": asset,
+                                    "amount_idr": order["amount_idr"],
+                                    "status": "FILLED",
+                                })
+                                continue
+                        except Exception:
+                            pass
+
                         try:
                             await self.indodax_client.cancel_order(pair, order["order_id"])
                         except Exception as ce:
@@ -661,7 +715,10 @@ class KiBotV3Orchestrator:
                     )
 
                     net_cash = est_sell_idr - sell_fee
-                    self.portfolio.deposit_cash(net_cash)
+                    self.portfolio.deposit_cash(net_cash, record_event=False)
+                    if hasattr(self.db, "get_state") and hasattr(self.db, "set_state"):
+                        prev_pt_res = float(self.db.get_state("profit_take_reserve_idr", "0") or 0.0)
+                        self.db.set_state("profit_take_reserve_idr", f"{prev_pt_res + net_cash:.2f}")
 
                     meta = {
                         "pnl_pct": pnl_pct,
@@ -879,6 +936,90 @@ class KiBotV3Orchestrator:
                     )
             return "\n".join(lines)
 
+        elif cmd == "/sat_status":
+            dry = self.satellite.get_dry_powder_idr()
+            pend = self.satellite.get_core_reinvest_pending_idr()
+            en = self.satellite.is_enabled()
+            return (
+                f"🛰️ <b>SATELLITE MICRO-SWING STATUS</b>\n"
+                f"• Status: {'AKTIF' if en else 'NONAKTIF'}\n"
+                f"• Dry Powder: Rp {dry:,.0f}\n"
+                f"• Pending Core Sweep: Rp {pend:,.0f}\n"
+                f"• Total Reserved: Rp {self.satellite.get_reserved_idr():,.0f}"
+            )
+
+        elif cmd == "/sat_toggle":
+            new_st = not self.satellite.is_enabled()
+            self.satellite.set_enabled(new_st)
+            return f"🛰️ Satellite Micro-Swing sekarang: <b>{'AKTIF' if new_st else 'NONAKTIF'}</b>"
+
+        elif cmd == "/sat_fund":
+            if not args:
+                return "❌ Format: /sat_fund <jumlah_idr>"
+            amt = float(args[0].replace(",", ""))
+            new_dry = self.satellite.add_dry_powder(amt)
+            return f"🛰️ Dry powder Satellite ditambah Rp {amt:,.0f}. Total: Rp {new_dry:,.0f}"
+
+        elif cmd in ("/sat_scan", "/scan"):
+            if getattr(self, "market_kb", None) is None:
+                return "⚠️ MarketKnowledgeBase belum aktif."
+            stats = await self.market_kb.refresh_full_universe(self.indodax_client)
+            tc = stats.get("tier_counts", {})
+            return (
+                f"🔍 <b>FULL-INDODAX MARKET SCANNER</b>\n"
+                f"• Total IDR Pairs Scanned: <b>{stats.get('coins_scanned_count', 0)}</b>\n"
+                f"• Tier 1 Bluechip: {tc.get('TIER1_BLUECHIP', 0)} | Tier 2 Midcap: {tc.get('TIER2_LIQUID_MIDCAP', 0)}\n"
+                f"• Tier 3 Watchlist: {tc.get('TIER3_WATCHLIST', 0)} | Blocked: {tc.get('BLOCKED_ILLIQUID', 0)}\n"
+                f"• BTC 24h: {stats.get('btc_24h_pct', 0):+.2f}% | Breadth Up: {stats.get('breadth_up_pct', 50):.1f}%"
+            )
+
+        elif cmd == "/sat_positions":
+            with self.db.get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT pair, strategy_name, status, entry_price, tp_price, net_profit_idr FROM satellite_positions ORDER BY id DESC LIMIT 10"
+                ).fetchall()
+            if not rows:
+                return "ℹ️ Belum ada posisi Satellite."
+            lines = ["🛰️ <b>POSISI SATELLITE TERBARU</b>"]
+            for r in rows:
+                lines.append(f"• {r['pair']} [{r['strategy_name']}] {r['status']} | Entry Rp {r['entry_price']:,.0f} -> TP Rp {r['tp_price']:,.0f}")
+            return "\n".join(lines)
+
+        elif cmd == "/strategy":
+            if getattr(self, "strategy_router", None) is None:
+                return "⚠️ StrategyRouter belum aktif."
+            fg = self.fetch_fear_and_greed_score()
+            uni = self.market_kb.get_universe_stats() if getattr(self, "market_kb", None) else {}
+            rot = self.strategy_router.select_active_rotation(fg, float(uni.get("btc_24h_pct") or 0.0), float(uni.get("breadth_up_pct") or 50.0))
+            return (
+                f"🧭 <b>STRATEGY ROUTER (5 ACTIVE + SANDBOX)</b>\n"
+                f"• Regime: <b>{rot['regime']}</b> (F&G {fg})\n"
+                f"• Core Weights: BTC {rot['core_target_weights']['BTC']*100:.0f}% / ETH {rot['core_target_weights']['ETH']*100:.0f}%\n"
+                f"• Active Satellite: <b>{rot['active_strategy']}</b>\n"
+                f"• Rotation Queue: {', '.join(rot['satellite_rotation'])}"
+            )
+
+        elif cmd == "/kpi":
+            if getattr(self, "kpi_tracker", None) is None:
+                return "⚠️ KPITracker belum aktif."
+            prices = self.get_current_prices(["BTC", "ETH", "USDT"])
+            snap = self.kpi_tracker.compute_and_save(
+                prices=prices,
+                fng_score=self.fetch_fear_and_greed_score(),
+                last_poll_ts=self.last_poll_ts,
+                consecutive_poll_failures=self.consecutive_poll_failures,
+                uptime_sec=time.time() - self.start_time,
+                is_paper=self.paper_mode,
+            )
+            return (
+                f"📈 <b>KIBOT V3 KPI SCORECARD (Grade {snap['kpi_grade']})</b>\n"
+                f"• Total Equity: Rp {snap['total_equity_idr']:,.0f}\n"
+                f"• Realized Net Profit: Rp {snap['realized_net_profit_idr']:,.0f}\n"
+                f"• Win Rate: {snap['win_rate_pct']:.1f}% ({snap['closed_trades_count']} trades)\n"
+                f"• Coins Scanned: {snap['coins_scanned_count']} | Active: {snap['active_strategy_name']}\n"
+                f"• Breaches: {', '.join(snap['kpi_breaches']) or 'NONE'}"
+            )
+
         elif cmd == "/limits":
             orders = self.portfolio.get_open_orders(status="OPEN")
             if not orders:
@@ -1007,9 +1148,12 @@ class KiBotV3Orchestrator:
                                 chat_id = str(message.get("chat", {}).get("id"))
                                 from_id = str(message.get("from", {}).get("id"))
 
-                                # Support commands directed to @KukiraKikiBot in group
-                                if text and "@" in text:
-                                    text = text.split("@")[0].strip()
+                                # Support commands directed to @KukiraKikiBot in group without stripping args
+                                if text and text.startswith("/"):
+                                    _parts = text.split()
+                                    if "@" in _parts[0]:
+                                        _parts[0] = _parts[0].split("@")[0]
+                                    text = " ".join(_parts).strip()
 
                                 is_authorized_user = (from_id == str(self.reporter.chat_id) or from_id == os.getenv("TELEGRAM_OWNER_ID", ""))
                                 is_direct = (chat_id == from_id and is_authorized_user)
@@ -1075,72 +1219,62 @@ class KiBotV3Orchestrator:
         print(f"📅 Next weekly report: {next_weekly.strftime('%Y-%m-%d %H:%M:%S WIB')}", flush=True)
         print(f"📅 Next monthly report: {next_monthly.strftime('%Y-%m-%d %H:%M:%S WIB')}", flush=True)
 
-        last_fired_day = None
         while True:
-            now_wib = datetime.now(WIB)
-            current_day = (now_wib.year, now_wib.month, now_wib.day)
-
-            # Daily Report at 08:00 WIB
-            if now_wib.hour == 8 and now_wib.minute == 0 and last_fired_day != current_day:
-                print("📢 Triggering Scheduled Daily 08:00 WIB Report...", flush=True)
-                prices = self.get_current_prices()
-                holdings = self.portfolio.get_holdings()
-                cash_val = holdings.get("IDR", 0.0)
-                # Save daily portfolio snapshot
-                self.portfolio.take_snapshot(
-                    cash_idr=cash_val,
-                    asset_prices=prices,
-                    regime_phase="ACCUMULATE_70_30",
-                    is_paper=self.paper_mode
-                )
-                rep = await self.handle_command_async("/report")
-                await self.reporter.send_message(rep)
-                last_fired_day = current_day
-                await asyncio.sleep(60)
-
-            # Weekly Report on Monday 00:00 WIB
-            if now_wib.weekday() == 0 and now_wib.hour == 0 and now_wib.minute == 0:
-                print("📢 Triggering Scheduled Weekly Monday 00:00 WIB Report...", flush=True)
-                perf = self._calculate_weekly_performance()
-                rep = self.reporter.format_weekly_report(
-                    nav_idr=perf["current_nav"],
-                    weekly_pnl_pct=perf["weekly_pnl_pct"],
-                    btc_benchmark_pnl_pct=perf["btc_benchmark_pnl_pct"],
-                )
-                await self.reporter.send_message(rep)
-                await asyncio.sleep(60)
-
-            # Monthly Report on 1st of month 08:00 WIB (including Oracle Console check reminder)
-            if now_wib.day == 1 and now_wib.hour == 8 and now_wib.minute == 0:
-                print("📢 Triggering Scheduled Monthly 1st 08:00 WIB Audit Report...", flush=True)
-                prices = self.get_current_prices()
-                nav = self.portfolio.get_nav(prices)
-                total_invested = self.portfolio.get_total_cost_basis()
-                total_monthly_topup = self.portfolio.get_monthly_topup_total()
-                all_time_pnl = round(((nav - total_invested) / total_invested * 100.0) if total_invested > 0 else 0.0, 2)
-
-                # Format base monthly audit report
-                monthly_rep = self.reporter.format_monthly_report(
-                    total_topup_idr=total_monthly_topup,
-                    nav_idr=nav,
-                    total_invested_idr=total_invested,
-                    all_time_pnl_pct=all_time_pnl,
-                    topup_count=1,
-                    manual_events=[]
-                )
-
-                # Append legitimate human safety net reminder (Task 6)
-                oracle_reminder = (
-                    "\n\n🛡️ <b>REMINDER PEMELIHARAAN INFRASTRUKTUR BULANAN:</b>\n"
-                    "• Silakan login ke <b>Oracle Cloud Console</b> dan verifikasi SG1 & Server 2 masih aktif (Running).\n"
-                    "• Cek saldo & batas disk space untuk memastikan status Always Free tetap aman tanpa risiko reclaim."
-                )
-                await self.reporter.send_message(monthly_rep + oracle_reminder)
-                await asyncio.sleep(60)
-
             try:
-                # Wrap scheduler iteration logic
-                pass
+                now_wib = datetime.now(WIB)
+                day_key = now_wib.strftime("%Y-%m-%d")
+                week_key = now_wib.strftime("%Y-W%W")
+                month_key = now_wib.strftime("%Y-%m")
+
+                # Daily Report at 08:00 WIB
+                if now_wib.hour == 8 and now_wib.minute == 0 and self.db.get_state("last_fired_daily") != day_key:
+                    print("📢 Triggering Scheduled Daily 08:00 WIB Report...", flush=True)
+                    prices = self.get_current_prices()
+                    holdings = self.portfolio.get_holdings()
+                    cash_val = holdings.get("IDR", 0.0)
+                    self.portfolio.take_snapshot(
+                        cash_idr=cash_val,
+                        asset_prices=prices,
+                        regime_phase="ACCUMULATE_70_30",
+                        is_paper=self.paper_mode
+                    )
+                    rep = await self.handle_command_async("/report")
+                    await self.reporter.send_message(rep)
+                    self.db.set_state("last_fired_daily", day_key)
+
+                # Weekly Report on Monday 00:00 WIB
+                if now_wib.weekday() == 0 and now_wib.hour == 0 and now_wib.minute == 0 and self.db.get_state("last_fired_week") != week_key:
+                    print("📢 Triggering Scheduled Weekly Monday 00:00 WIB Report...", flush=True)
+                    perf = self._calculate_weekly_performance()
+                    rep = self.reporter.format_weekly_report(
+                        nav_idr=perf["current_nav"],
+                        weekly_pnl_pct=perf["weekly_pnl_pct"],
+                        btc_benchmark_pnl_pct=perf["btc_benchmark_pnl_pct"],
+                    )
+                    await self.reporter.send_message(rep)
+                    self.db.set_state("last_fired_week", week_key)
+
+                # Monthly Report on 1st of month 08:00 WIB
+                if now_wib.day == 1 and now_wib.hour == 8 and now_wib.minute == 0 and self.db.get_state("last_fired_month") != month_key:
+                    print("📢 Triggering Scheduled Monthly 1st 08:00 WIB Audit Report...", flush=True)
+                    prices = self.get_current_prices()
+                    nav = self.portfolio.get_nav(prices)
+                    total_invested = self.portfolio.get_total_cost_basis()
+                    total_monthly_topup = self.portfolio.get_monthly_topup_total()
+                    all_time_pnl = round(((nav - total_invested) / total_invested * 100.0) if total_invested > 0 else 0.0, 2)
+                    monthly_rep = self.reporter.format_monthly_report(
+                        total_topup_idr=total_monthly_topup,
+                        nav_idr=nav,
+                        total_invested_idr=total_invested,
+                        all_time_pnl_pct=all_time_pnl,
+                        topup_count=1,
+                        manual_events=[]
+                    )
+                    await self.reporter.send_message(monthly_rep)
+                    self.db.set_state("last_fired_month", month_key)
+
+                self.consecutive_scheduler_failures = 0
+                self.first_scheduler_failure_ts = None
             except Exception as e:
                 self.consecutive_scheduler_failures += 1
                 now = time.time()
@@ -1185,6 +1319,17 @@ class KiBotV3Orchestrator:
                         await asyncio.sleep(180)
                         continue
                     current_bal = await self.indodax_client.get_balance()
+
+                # Reconcile Satellite positions BEFORE event_detector so bot fills don't emit false manual alerts
+                if hasattr(self, "satellite") and getattr(self.settings, "SATELLITE_ENABLED", True):
+                    try:
+                        sat_rec = await self.satellite.reconcile_positions()
+                        if sat_rec.get("trade_happened"):
+                            self.event_detector.set_trade_happened(True)
+                            if not self.paper_mode:
+                                current_bal = await self.indodax_client.get_balance()
+                    except Exception as sat_rec_err:
+                        print(f"⚠️ Satellite reconcile warning: {sat_rec_err}", flush=True)
 
                 if self._last_balance_snapshot:
                     events = self.event_detector.detect_events(
@@ -1243,11 +1388,21 @@ class KiBotV3Orchestrator:
                     detailed_bal = await self.indodax_client.get_detailed_balance()
                     free_idr = float((detailed_bal.get("idr") or {}).get("free", 0.0) or 0.0)
                     sat_reserved = self.satellite.get_reserved_idr() if hasattr(self, "satellite") else 0.0
-                    curr_idr = max(0.0, free_idr - sat_reserved)
+                    fg_now = self.fetch_fear_and_greed_score()
+                    pt_reserve = float(self.db.get_state("profit_take_reserve_idr", "0") or 0.0) if hasattr(self.db, "get_state") else 0.0
+                    uni_stats = self.market_kb.get_universe_stats() if getattr(self, "market_kb", None) else {}
+                    btc_24h_now = float(uni_stats.get("btc_24h_pct") or 0.0)
+                    if pt_reserve > 0 and (
+                        fg_now <= int(getattr(self.settings, "PROFIT_TAKE_RESERVE_RELEASE_FNG", 45))
+                        or btc_24h_now <= float(getattr(self.settings, "PROFIT_TAKE_RESERVE_RELEASE_DROP_PCT", -8.0))
+                    ):
+                        pt_reserve = 0.0
+                        if hasattr(self.db, "set_state"):
+                            self.db.set_state("profit_take_reserve_idr", "0.0")
+                    curr_idr = max(0.0, free_idr - sat_reserved - pt_reserve)
                     last_idle_ts = float(getattr(self, "_last_idle_deploy_ts", 0.0) or 0.0)
                     if last_idle_ts == 0.0 and hasattr(self.db, "get_state"):
                         last_idle_ts = float(self.db.get_state("last_idle_deploy_ts", "0") or "0")
-                    fg_now = self.fetch_fear_and_greed_score()
                     if (
                         curr_idr >= float(self.settings.MIN_TOPUP_IDR)
                         and (time.time() - last_idle_ts) >= 21600.0
@@ -1308,12 +1463,37 @@ class KiBotV3Orchestrator:
                 self._last_balance_snapshot = dict(current_bal)
                 self._save_last_balance_snapshot(self._last_balance_snapshot)
 
+                # Refresh Full-Indodax Market Knowledge Base every SCANNER_REFRESH_SEC (900s)
+                if getattr(self, "market_kb", None) is not None:
+                    last_scan_ts = float(getattr(self, "_last_scanner_ts", 0.0) or 0.0)
+                    if (time.time() - last_scan_ts) >= float(getattr(self.settings, "SCANNER_REFRESH_SEC", 900)):
+                        try:
+                            await self.market_kb.refresh_full_universe(self.indodax_client)
+                            self._last_scanner_ts = time.time()
+                        except Exception as scan_err:
+                            print(f"⚠️ Market scanner refresh warning: {scan_err}", flush=True)
+
                 # Record successful balance poll ONLY after full cycle + snapshot save succeeds
                 self.last_poll_ts = time.time()
                 if self.consecutive_poll_failures > 0:
                     print(f"✅ Balance Poller recovered after {self.consecutive_poll_failures} failures.", flush=True)
                 self.consecutive_poll_failures = 0
                 self.first_poll_failure_ts = None
+
+                # Persist KiBot KPI Snapshot
+                if getattr(self, "kpi_tracker", None) is not None:
+                    try:
+                        prices_kpi = self.get_current_prices(["BTC", "ETH", "USDT"])
+                        self.kpi_tracker.compute_and_save(
+                            prices=prices_kpi,
+                            fng_score=self.fetch_fear_and_greed_score(),
+                            last_poll_ts=self.last_poll_ts,
+                            consecutive_poll_failures=self.consecutive_poll_failures,
+                            uptime_sec=time.time() - self.start_time,
+                            is_paper=self.paper_mode,
+                        )
+                    except Exception as kpi_err:
+                        print(f"⚠️ KPI snapshot warning: {kpi_err}", flush=True)
             except Exception as e:
                 self.consecutive_poll_failures += 1
                 now = time.time()

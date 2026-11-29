@@ -10,9 +10,11 @@ References:
 """
 
 import os
+import json
 import hmac
 import hashlib
 import time
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from urllib.parse import urlencode
 from typing import Dict, Any, Optional
 import aiohttp
@@ -111,22 +113,36 @@ class IndodaxClient:
             return balances
 
     @staticmethod
-    def snap_price(price: float, precision: int = 1, round_down: bool = True) -> float:
-        prec = max(1, int(precision or 1))
-        if round_down:
-            return float((int(price) // prec) * prec)
-        return float(((int(price) + prec - 1) // prec) * prec)
+    def snap_price(price: float, precision: float = 1.0, round_down: bool = True) -> float:
+        prec_val = float(precision or 1.0)
+        if prec_val <= 0:
+            prec_val = 1.0
+        d_price = Decimal(str(price))
+        d_prec = Decimal(str(prec_val))
+        rounding = ROUND_DOWN if round_down else ROUND_UP
+        steps = (d_price / d_prec).to_integral_value(rounding=rounding)
+        return float(steps * d_prec)
+
+    @staticmethod
+    def snap_qty(qty: float, qty_increment: float = 1e-8) -> float:
+        inc_val = float(qty_increment or 1e-8)
+        if inc_val <= 0:
+            inc_val = 1e-8
+        d_qty = Decimal(str(qty))
+        d_inc = Decimal(str(inc_val))
+        steps = (d_qty / d_inc).to_integral_value(rounding=ROUND_DOWN)
+        return float(steps * d_inc)
 
     async def get_detailed_balance(self) -> Dict[str, Dict[str, float]]:
         """Returns {asset: {'free': float, 'locked': float, 'total': float}}."""
-        if not self.api_key or not self.secret_key:
+        if not self.api_key or not self.api_secret:
             raise ValueError("Missing Indodax API credentials.")
         timestamp = int(time.time() * 1000)
         params = {"timestamp": timestamp, "recvWindow": 5000}
-        query_string = urllib.parse.urlencode(params)
-        signature = self._sign(query_string)
-        url = f"{self.BASE_URL}/api/v2/account?{query_string}"
-        headers = {"X-API-KEY": self.api_key, "Sign": signature}
+        query_string = urlencode(params)
+        signature = self._sign_payload_v2(params)
+        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/account?{query_string}"
+        headers = {"X-APIKEY": self.api_key, "Sign": signature}
         session = await self._get_session()
         async with session.get(url, headers=headers) as resp:
             if resp.status != 200:
@@ -143,15 +159,15 @@ class IndodaxClient:
 
     async def get_order_status(self, pair: str, order_id: str) -> Dict[str, Any]:
         """Queries GET /api/v2/order for exact fill/status verification."""
-        if not self.api_key or not self.secret_key:
+        if not self.api_key or not self.api_secret:
             raise ValueError("Missing Indodax API credentials.")
         symbol = pair.lower().replace("_", "")
         timestamp = int(time.time() * 1000)
         params = {"symbol": symbol, "orderId": str(order_id), "timestamp": timestamp, "recvWindow": 5000}
-        query_string = urllib.parse.urlencode(params)
-        signature = self._sign(query_string)
-        url = f"{self.BASE_URL}/api/v2/order?{query_string}"
-        headers = {"X-API-KEY": self.api_key, "Sign": signature}
+        query_string = urlencode(params)
+        signature = self._sign_payload_v2(params)
+        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/order?{query_string}"
+        headers = {"X-APIKEY": self.api_key, "Sign": signature}
         session = await self._get_session()
         async with session.get(url, headers=headers) as resp:
             text = await resp.text()
@@ -161,28 +177,80 @@ class IndodaxClient:
 
     async def get_summaries(self) -> Dict[str, Any]:
         session = await self._get_session()
-        async with session.get(f"{self.BASE_URL}/api/summaries") as resp:
+        async with session.get(f"{self.PUBLIC_BASE_URL}/summaries") as resp:
             if resp.status != 200:
                 return {}
             return await resp.json()
+
+    async def get_price_increments(self) -> Dict[str, float]:
+        now = time.time()
+        if hasattr(self, "_price_inc_cache") and (now - getattr(self, "_price_inc_ts", 0.0)) < 3600:
+            return self._price_inc_cache
+        session = await self._get_session()
+        async with session.get(f"{self.PUBLIC_BASE_URL}/price_increments") as resp:
+            if resp.status != 200:
+                return getattr(self, "_price_inc_cache", {})
+            data = await resp.json()
+            raw = data.get("increments", {}) if isinstance(data, dict) else {}
+            out: Dict[str, float] = {}
+            for k, v in raw.items():
+                try:
+                    out[str(k).lower()] = float(v)
+                except (TypeError, ValueError):
+                    continue
+            self._price_inc_cache = out
+            self._price_inc_ts = now
+            return out
 
     async def get_pair_rules(self) -> Dict[str, Dict[str, Any]]:
         now = time.time()
         if hasattr(self, "_pair_rules_cache") and (now - getattr(self, "_pair_rules_ts", 0.0)) < 3600:
             return self._pair_rules_cache
+        increments = await self.get_price_increments()
         session = await self._get_session()
-        async with session.get(f"{self.BASE_URL}/api/pairs") as resp:
+        async with session.get(f"{self.PUBLIC_BASE_URL}/pairs") as resp:
             if resp.status != 200:
                 return getattr(self, "_pair_rules_cache", {})
             rows = await resp.json()
-            rules = {}
+            rules: Dict[str, Dict[str, Any]] = {}
             for r in rows if isinstance(rows, list) else []:
-                pid = str(r.get("id") or "").lower()
-                if pid:
-                    rules[pid] = {
-                        "price_precision": int(r.get("price_precision") or 1),
-                        "trade_min_base_currency": float(r.get("trade_min_base_currency") or 10000.0),
-                    }
+                compact_id = str(r.get("id") or "").lower()
+                ticker_id = str(r.get("ticker_id") or "").lower()
+                base_ccy = str(r.get("base_currency") or "").lower()
+                traded_unit = str(r.get("traded_currency_unit") or r.get("traded_currency") or "").upper()
+                if not compact_id and not ticker_id:
+                    continue
+                if not ticker_id and traded_unit and base_ccy:
+                    ticker_id = f"{traded_unit.lower()}_{base_ccy}"
+                prec = increments.get(ticker_id)
+                if prec is None:
+                    try:
+                        prec = float(r.get("price_precision") or 1.0)
+                    except (TypeError, ValueError):
+                        prec = 1.0
+                try:
+                    qty_inc = float(r.get("quantity_increment") or 1e-8)
+                except (TypeError, ValueError):
+                    qty_inc = 1e-8
+                rule = {
+                    "compact_id": compact_id,
+                    "ticker_id": ticker_id,
+                    "pair_upper": f"{traded_unit}_{base_ccy.upper()}" if traded_unit and base_ccy else ticker_id.upper(),
+                    "base_currency": base_ccy,
+                    "traded_currency_unit": traded_unit,
+                    "price_precision": float(prec or 1.0),
+                    "quantity_increment": float(qty_inc or 1e-8),
+                    "trade_min_base_currency": float(r.get("trade_min_base_currency") or 10000.0),
+                    "trade_min_traded_currency": float(r.get("trade_min_traded_currency") or 0.0),
+                    "is_maintenance": bool(int(r.get("is_maintenance") or 0)),
+                    "is_market_suspended": bool(int(r.get("is_market_suspended") or 0)),
+                }
+                if compact_id:
+                    rules[compact_id] = rule
+                if ticker_id:
+                    rules[ticker_id] = rule
+                if rule["pair_upper"]:
+                    rules[rule["pair_upper"]] = rule
             self._pair_rules_cache = rules
             self._pair_rules_ts = now
             return rules
@@ -193,8 +261,12 @@ class IndodaxClient:
         return s or "0"
 
     @staticmethod
-    def _fmt_price(val: float) -> str:
-        return str(int(round(float(val))))
+    def _fmt_price(val: float, precision: Optional[float] = None) -> str:
+        fval = float(val)
+        if (precision is not None and float(precision) < 1.0) or (fval != int(fval) and abs(fval) < 1000.0):
+            s = f"{fval:.8f}".rstrip("0").rstrip(".")
+            return s or "0"
+        return str(int(round(fval)))
 
     async def place_buy_order(
         self,
