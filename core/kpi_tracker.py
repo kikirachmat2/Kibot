@@ -29,10 +29,15 @@ class KPITracker:
         uptime_sec: float = 999.0,
         is_paper: bool = True,
         save_history: bool = False,
+        balances: Optional[Dict[str, float]] = None,
     ) -> Dict[str, Any]:
         now = time.time()
         prices = prices or {"BTC": 0.0, "ETH": 0.0, "USDT": 16000.0}
         total_equity = float(self.portfolio.get_nav(prices)) if self.portfolio else 0.0
+        if total_equity <= 0 and balances:
+            with self.db.get_connection() as _c:
+                px = {r["base_asset"].lower(): float(r["last_price_idr"] or 0.0) for r in _c.execute("SELECT base_asset, last_price_idr FROM indodax_coin_knowledge")}
+            total_equity = sum(float(a) * (1.0 if k == "idr" else px.get(k, 0.0)) for k, a in balances.items())
         cost_basis = float(self.portfolio.get_total_cost_basis()) if self.portfolio else 0.0
         unrealized_pnl_pct = round(((total_equity - cost_basis) / cost_basis * 100.0), 2) if cost_basis > 0 else 0.0
 

@@ -1491,6 +1491,7 @@ class KiBotV3Orchestrator:
                             consecutive_poll_failures=self.consecutive_poll_failures,
                             uptime_sec=time.time() - self.start_time,
                             is_paper=self.paper_mode,
+                            balances=dict(self._last_balance_snapshot),
                         )
                     except Exception as kpi_err:
                         print(f"⚠️ KPI snapshot warning: {kpi_err}", flush=True)
