@@ -315,6 +315,57 @@ class PortfolioTracker:
                 holdings[row[0]] = row[1]
         return holdings
 
+    def reconcile_from_exchange_balances(
+        self,
+        balances: Dict[str, float],
+        prices: Dict[str, float],
+        dust_idr_threshold: float = 500.0,
+    ) -> int:
+        """Auto-syncs IDR & seeds missing non-dust live crypto holdings into positions."""
+        reconciled = 0
+        with self.db.get_connection() as conn:
+            idr_bal = float(balances.get("idr") or 0.0)
+            row_idr = conn.execute("SELECT amount FROM positions WHERE asset = 'IDR'").fetchone()
+            if row_idr is None or abs(float(row_idr[0] or 0.0) - idr_bal) > 1.0:
+                conn.execute(
+                    """
+                    INSERT INTO positions (asset, amount, cost_basis_idr, total_invested_idr, updated_at)
+                    VALUES ('IDR', ?, 1.0, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(asset) DO UPDATE SET
+                        amount = excluded.amount,
+                        total_invested_idr = excluded.total_invested_idr,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (idr_bal, idr_bal),
+                )
+                reconciled += 1
+
+            for asset_low, amt in balances.items():
+                asset = str(asset_low).upper()
+                if asset == "IDR" or float(amt or 0.0) <= 0:
+                    continue
+                px = float(prices.get(asset) or 0.0)
+                if px > 0 and (float(amt) * px) < dust_idr_threshold:
+                    continue
+                existing = conn.execute("SELECT amount, cost_basis_idr FROM positions WHERE asset = ?", (asset,)).fetchone()
+                if existing is None or float(existing[0] or 0.0) <= 0:
+                    est_invested = round(float(amt) * px, 2) if px > 0 else 0.0
+                    conn.execute(
+                        """
+                        INSERT INTO positions (asset, amount, cost_basis_idr, total_invested_idr, updated_at)
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(asset) DO UPDATE SET
+                            amount = excluded.amount,
+                            cost_basis_idr = excluded.cost_basis_idr,
+                            total_invested_idr = excluded.total_invested_idr,
+                            updated_at = CURRENT_TIMESTAMP
+                        """,
+                        (asset, float(amt), px, est_invested),
+                    )
+                    reconciled += 1
+            conn.commit()
+        return reconciled
+
     def get_total_cost_basis(self) -> float:
         """Returns total invested IDR across active positions."""
         total = 0.0

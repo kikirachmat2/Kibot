@@ -43,13 +43,14 @@ class StrategyRouter:
         breadth_up_pct: float = 50.0,
         news_sentiment: str = "NEUTRAL",
     ) -> str:
-        if fng_score <= 25 or btc_24h_pct <= -8.0:
+        # Canonical 4-Regime Classifier (identical to Personal AI/ops/indodax_intel.py)
+        if btc_24h_pct <= -8.0 or (fng_score <= 25 and breadth_up_pct < 50.0 and btc_24h_pct <= 0.5):
             return "EXTREME_FEAR"
-        if btc_24h_pct <= -4.0 or (fng_score <= 35 and breadth_up_pct < 30.0):
+        if btc_24h_pct <= -4.0 or (fng_score <= 35 and breadth_up_pct < 35.0) or (breadth_up_pct < 25.0 and str(news_sentiment).upper() == "BEARISH"):
             return "BEARISH"
         if fng_score <= 82 and (
-            btc_24h_pct >= 2.0
-            or (breadth_up_pct >= 55.0 and fng_score >= 45 and str(news_sentiment).upper() != "BEARISH")
+            (btc_24h_pct >= 2.0 and fng_score >= 30)
+            or (breadth_up_pct >= 55.0 and fng_score >= 40 and str(news_sentiment).upper() != "BEARISH")
         ):
             return "BULLISH_MOMENTUM"
         return "NEUTRAL"
@@ -231,7 +232,7 @@ class StrategyRouter:
         buy_ttl_hours = 6
 
         if strategy_name == "DIP_MEAN_REVERSION":
-            if not (20 <= fng_score <= 72) or tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP"):
+            if not (0 <= fng_score <= 72) or tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP"):
                 return None
             if spread > 0.40 or range_24h > 35.0 or not (2.5 <= pullback <= 6.5) or rpos > 0.30 or not (-8.0 <= chg24 <= 1.0):
                 return None

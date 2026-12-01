@@ -252,7 +252,8 @@ class SatelliteSwingManager:
 
                 if filled:
                     reconciled_fills += 1
-                    trade_happened = True
+                    if not is_shadow:
+                        trade_happened = True
                     qty = float(pos["qty"])
                     entry_p = float(pos["entry_price"])
                     notional = round(qty * entry_p, 2)
@@ -352,7 +353,8 @@ class SatelliteSwingManager:
 
                 if tp_filled:
                     closed_positions += 1
-                    trade_happened = True
+                    if not is_shadow:
+                        trade_happened = True
                     qty = float(pos["qty"])
                     total_cost = float(pos["total_cost_idr"])
                     gross = round(qty * exit_p, 2)
@@ -405,7 +407,7 @@ class SatelliteSwingManager:
                         if self.strategy_router:
                             self.strategy_router.evaluate_shadow_graduation(sname)
 
-                    if self.market_kb:
+                    if self.market_kb and not is_shadow:
                         self.market_kb.record_trade_outcome(pair, net_profit, net_roi_pct)
 
                     close_status = "CLOSED_BE" if int(pos.get("be_ratcheted") or 0) == 1 else "CLOSED_TP"
@@ -507,6 +509,7 @@ class SatelliteSwingManager:
 
         if self.strategy_router:
             self.strategy_router.sync_proposals_from_gate()
+            self._run_shadow_entries(fng_score, btc_24h_pct, breadth_up_pct, news_sentiment)
 
         _, slot_budget = self.compute_slot_budget(total_equity_idr)
         entries_placed = 0
@@ -607,6 +610,82 @@ class SatelliteSwingManager:
             "entries_placed": entries_placed,
             "dry_powder_idr": self.get_dry_powder_idr(),
         }
+
+    def _run_shadow_entries(
+        self,
+        fng_score: int,
+        btc_24h_pct: float = 0.0,
+        breadth_up_pct: float = 50.0,
+        news_sentiment: str = "NEUTRAL",
+    ) -> int:
+        """Simulates SHADOW_TRIAL sandbox proposals in real time without touching real IDR."""
+        if not self.strategy_router:
+            return 0
+        with self.db.get_connection() as conn:
+            trials = conn.execute(
+                "SELECT strategy_id, spec_json FROM strategy_sandbox WHERE status = 'SHADOW_TRIAL'"
+            ).fetchall()
+            if not trials:
+                return 0
+            open_shadow = {
+                str(r["strategy_name"])
+                for r in conn.execute(
+                    "SELECT strategy_name FROM satellite_positions WHERE is_shadow = 1 AND status IN ('BUY_PENDING', 'TP_PENDING')"
+                ).fetchall()
+            }
+            coins = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM indodax_coin_knowledge WHERE liquidity_tier = 'TIER1_BLUECHIP' ORDER BY vol_24h_idr DESC"
+                ).fetchall()
+            ]
+        placed = 0
+        f_b = IDR_BUY_FEES.maker_pct / 100.0
+        for tr in trials:
+            sid = str(tr["strategy_id"])
+            if sid in open_shadow:
+                continue
+            try:
+                spec = json.loads(tr["spec_json"])
+            except Exception:
+                continue
+            for coin in coins:
+                cand = self.strategy_router._score_coin_for_strategy(
+                    strategy_name=sid,
+                    coin=coin,
+                    fng_score=fng_score,
+                    btc_24h_pct=btc_24h_pct,
+                    open_pairs=set(),
+                    open_rung1_prices={},
+                    spec_override=spec,
+                )
+                if cand:
+                    notional = 100_000.0
+                    qty = IndodaxClient.snap_qty(notional / cand["limit_price"], cand.get("quantity_increment", 1e-8))
+                    if qty <= 0:
+                        continue
+                    buy_fee = round(notional * f_b, 2)
+                    exp_iso = (datetime.now(timezone.utc) + timedelta(hours=int(cand.get("buy_ttl_hours") or 6))).isoformat()
+                    with self.db.get_connection() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO satellite_positions (
+                                pair, asset, status, is_paper, buy_order_id,
+                                entry_price, qty, notional_idr, buy_fee_idr, total_cost_idr,
+                                tp_price, be_price, buy_expires_at, strategy_name, is_shadow,
+                                regime_at_entry, range_pos_at_entry, be_days
+                            ) VALUES (?, ?, 'BUY_PENDING', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                            """,
+                            (
+                                cand["pair"], cand["asset"], f"SHADOW-{sid}-{int(datetime.now(timezone.utc).timestamp())}",
+                                cand["limit_price"], qty, notional, buy_fee, round(notional + buy_fee, 2),
+                                cand["tp_price"], cand["be_price"], exp_iso, sid, "SHADOW", cand.get("rpos", 0.5), int(cand.get("be_days") or 14),
+                            ),
+                        )
+                        conn.commit()
+                    placed += 1
+                    break
+        return placed
 
 
 SatelliteSwingHarvester = SatelliteSwingManager

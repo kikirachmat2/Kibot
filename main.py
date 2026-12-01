@@ -1331,11 +1331,21 @@ class KiBotV3Orchestrator:
                     except Exception as sat_rec_err:
                         print(f"⚠️ Satellite reconcile warning: {sat_rec_err}", flush=True)
 
+                if not self.paper_mode:
+                    try:
+                        _p_rec = self.get_current_prices(["BTC", "ETH", "USDT"])
+                        self.portfolio.reconcile_from_exchange_balances(current_bal, _p_rec)
+                    except Exception as rec_err:
+                        print(f"⚠️ Exchange balance reconcile warning: {rec_err}", flush=True)
+
                 if self._last_balance_snapshot:
-                    events = self.event_detector.detect_events(
-                        current_balances=current_bal,
-                        previous_balances=self._last_balance_snapshot
-                    )
+                    try:
+                        events = self.event_detector.detect_events(
+                            current_balances=current_bal,
+                            previous_balances=self._last_balance_snapshot
+                        )
+                    finally:
+                        self.event_detector.set_trade_happened(False)
                     prices = self.get_current_prices()
 
                     for ev in events:
@@ -1452,10 +1462,13 @@ class KiBotV3Orchestrator:
                     prices_sat = self.get_current_prices(["BTC", "ETH", "USDT"])
                     total_eq_sat = self.portfolio.get_nav(prices_sat)
                     fg_sat = self.fetch_fear_and_greed_score()
+                    uni_sat = self.market_kb.get_universe_stats() if getattr(self, "market_kb", None) else {}
                     await self.satellite.run_cycle(
                         total_equity_idr=total_eq_sat,
                         fng_score=fg_sat,
                         core_deploy_callback=self._execute_topup_deployment,
+                        btc_24h_pct=float(uni_sat.get("btc_24h_pct") or 0.0),
+                        breadth_up_pct=float(uni_sat.get("breadth_up_pct") or 50.0),
                     )
                     if not self.paper_mode:
                         current_bal = await self.indodax_client.get_balance()

@@ -129,7 +129,7 @@ class KPITracker:
             breaches.append("WIN_RATE_BELOW_55")
             if win_rate < 40.0:
                 critical_breaches.append("WIN_RATE_BELOW_40")
-        if closed_count >= 1 and fee_ratio > 0.35:
+        if closed_count >= 3 and fee_ratio > 0.35:
             breaches.append("FEE_RATIO_EXCESSIVE")
         if max_dd >= 10.0:
             breaches.append("DRAWDOWN_BREACH_10PCT")
