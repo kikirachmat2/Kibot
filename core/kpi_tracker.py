@@ -85,7 +85,7 @@ class KPITracker:
             else:
                 fee_ratio = 0.0
 
-            win_rate = round((wins / closed_count) * 100.0, 2) if closed_count > 0 else 100.0
+            win_rate = round((wins / closed_count) * 100.0, 2) if closed_count > 0 else 0.0
 
             # Max drawdown across consistent mode snapshots
             eq_rows = conn.execute(

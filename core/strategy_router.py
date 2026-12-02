@@ -225,6 +225,12 @@ class StrategyRouter:
         if int(coin.get("consecutive_losses") or 0) >= 3:
             return None
 
+        gate_data = self._read_gate_safe() if hasattr(self, "_read_gate_safe") else {}
+        sym = pair.replace("_idr", "").upper()
+        blacklist = {str(x).upper() for x in (gate_data.get("coin_blacklist") or [])}
+        if sym in blacklist:
+            return None
+
         limit_raw = 0.0
         tp_pct = 0.045
         be_pct = 0.007

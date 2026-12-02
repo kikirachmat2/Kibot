@@ -665,7 +665,12 @@ class KiBotV3Orchestrator:
             last_take_ts = self.portfolio.get_last_profit_take_time(asset)
             in_cooldown = (last_take_ts is not None) and ((now_ts - last_take_ts) < cooldown_seconds)
 
-            sell_amount = round(amount * 0.15, 8)
+            total_equity_idr = self.portfolio.get_nav(prices)
+            is_micro_portfolio = float(total_equity_idr or 0.0) < 500_000.0
+            if is_micro_portfolio:
+                sell_amount = round(min(amount * 0.50, max(amount * 0.25, 30_000.0 / max(1.0, curr_price))), 8)
+            else:
+                sell_amount = round(amount * 0.15, 8)
             est_sell_idr = round(sell_amount * curr_price, 2)
 
             check = {
@@ -678,10 +683,12 @@ class KiBotV3Orchestrator:
                 "reason": ""
             }
 
-            if pnl_pct < 25.0:
-                check["reason"] = f"Floating profit {pnl_pct:+.1f}% < +25.0% target"
-            elif fg_score < 78:
-                check["reason"] = f"Fear & Greed {fg_score} < 78 (belum Extreme Greed)"
+            pnl_req = 8.0 if is_micro_portfolio else 25.0
+            fg_req = 68 if (is_micro_portfolio and pnl_pct >= 6.0) else (0 if is_micro_portfolio else 78)
+            if pnl_pct < pnl_req and not (is_micro_portfolio and fg_score >= 68 and pnl_pct >= 6.0):
+                check["reason"] = f"Floating profit {pnl_pct:+.1f}% < +{pnl_req:.1f}% target"
+            elif fg_req > 0 and fg_score < fg_req:
+                check["reason"] = f"Fear & Greed {fg_score} < {fg_req} (belum Extreme Greed)"
             elif est_sell_idr < 25_000:
                 check["reason"] = f"Nilai jual Rp {est_sell_idr:,.0f} < batas minimum Rp 25.000"
             elif in_cooldown:
@@ -1463,12 +1470,22 @@ class KiBotV3Orchestrator:
                     total_eq_sat = self.portfolio.get_nav(prices_sat)
                     fg_sat = self.fetch_fear_and_greed_score()
                     uni_sat = self.market_kb.get_universe_stats() if getattr(self, "market_kb", None) else {}
+                    gate_intel = {}
+                    news_sent = "NEUTRAL"
+                    try:
+                        from intelligence.zura_gatekeeper import read_zura_gate
+                        gdata = read_zura_gate() or {}
+                        gate_intel = gdata.get("indodax_intel") or {}
+                        news_sent = str((gate_intel.get("trader_calls_sentiment") or {}).get("sentiment") or "NEUTRAL").upper()
+                    except Exception:
+                        pass
                     await self.satellite.run_cycle(
                         total_equity_idr=total_eq_sat,
                         fng_score=fg_sat,
                         core_deploy_callback=self._execute_topup_deployment,
                         btc_24h_pct=float(uni_sat.get("btc_24h_pct") or 0.0),
                         breadth_up_pct=float(uni_sat.get("breadth_up_pct") or 50.0),
+                        news_sentiment=news_sent,
                     )
                     if not self.paper_mode:
                         current_bal = await self.indodax_client.get_balance()
@@ -1481,7 +1498,13 @@ class KiBotV3Orchestrator:
                     last_scan_ts = float(getattr(self, "_last_scanner_ts", 0.0) or 0.0)
                     if (time.time() - last_scan_ts) >= float(getattr(self.settings, "SCANNER_REFRESH_SEC", 900)):
                         try:
-                            await self.market_kb.refresh_full_universe(self.indodax_client)
+                            gate_intel_scan = {}
+                            try:
+                                from intelligence.zura_gatekeeper import read_zura_gate
+                                gate_intel_scan = (read_zura_gate() or {}).get("indodax_intel") or {}
+                            except Exception:
+                                pass
+                            await self.market_kb.refresh_full_universe(self.indodax_client, gate_intel=gate_intel_scan)
                             self._last_scanner_ts = time.time()
                         except Exception as scan_err:
                             print(f"⚠️ Market scanner refresh warning: {scan_err}", flush=True)

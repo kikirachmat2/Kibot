@@ -108,7 +108,7 @@ class MarketKnowledgeBase:
             tc = gate_intel.get("trader_calls_sentiment") or {}
             sent_str = str(tc.get("sentiment") or "NEUTRAL").upper()
             news_sentiment_score = 1.0 if sent_str == "BULLISH" else (-1.0 if sent_str == "BEARISH" else 0.0)
-            for hp in gate_intel.get("hot_pairs") or []:
+            for hp in gate_intel.get("called_indodax_coins") or gate_intel.get("hot_pairs") or []:
                 sym = str(hp.get("symbol") or "").upper()
                 if sym:
                     news_mentions_map[sym] = int(hp.get("mentions", 0) or 0)

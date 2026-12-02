@@ -6,6 +6,7 @@ Supports full lifecycle:
   -> sweep_core_profits -> execute_entries (via StrategyRouter) + Shadow Trial ticks.
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -328,7 +329,7 @@ class SatelliteSwingManager:
                 if not is_paper and not tp_oid:
                     try:
                         res = await self.client.place_sell_order(pair, float(pos["tp_price"]), float(pos["qty"]), order_type="LIMIT")
-                        tp_oid = str(res.get("order_id") or "") or None
+                        tp_oid = str(res.get("orderId") or res.get("order_id") or "") or None
                         if tp_oid:
                             with self.db.get_connection() as conn:
                                 conn.execute("UPDATE satellite_positions SET tp_order_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (tp_oid, pid))
@@ -446,7 +447,7 @@ class SatelliteSwingManager:
                                 new_tp = max(be_price, IndodaxClient.snap_price(best_bid + prec, prec, round_down=False))
                             try:
                                 res = await self.client.place_sell_order(pair, new_tp, float(pos["qty"]), order_type="LIMIT")
-                                tp_oid = str(res.get("order_id") or "") or tp_oid
+                                tp_oid = str(res.get("orderId") or res.get("order_id") or "") or tp_oid
                             except Exception:
                                 pass
                         with self.db.get_connection() as conn:
