@@ -52,21 +52,21 @@ BUILTIN_QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
 }
 
 
-def _entry_signal(strategy_id: str, ind: Dict[str, Any]) -> bool:
+def _entry_signal(strategy_id: str, ind: Dict[str, Any], spec: Optional[Dict[str, Any]] = None) -> bool:
     rsi = float(ind.get("rsi14", 50.0))
     bb_b = float(ind.get("bb_pct_b", 0.5))
     vz = float(ind.get("vol_zscore", 0.0))
     trend = str(ind.get("trend", "CHOP"))
+    rsi_cap = float((spec or {}).get("rsi_entry_max") or 0.0)
     if strategy_id == "DIP_MEAN_REVERSION":
-        return rsi <= 36.0 and bb_b <= 0.20
+        return rsi <= (rsi_cap or 36.0) and bb_b <= 0.20
     if strategy_id == "CAPITULATION_SNIPER":
-        return rsi <= 26.0 and bb_b <= 0.08 and vz >= 1.0
+        return rsi <= (rsi_cap or 26.0) and bb_b <= 0.08 and vz >= 1.0
     if strategy_id == "MOMENTUM_PULLBACK":
-        return float(ind.get("ema21", 0.0)) > float(ind.get("ema50", 0.0)) and 38.0 <= rsi <= 52.0 and bool(ind.get("macd_turning_up"))
+        return float(ind.get("ema21", 0.0)) > float(ind.get("ema50", 0.0)) and 38.0 <= rsi <= (rsi_cap or 52.0) and bool(ind.get("macd_turning_up"))
     if strategy_id == "RANGE_GRID_HARVESTER":
-        return trend == "CHOP" and bb_b <= 0.15 and rsi <= 42.0
-    # Custom AI-proposed strategy: oversold/mean-reversion + positive momentum turn
-    return rsi <= 38.0 and bb_b <= 0.25
+        return trend == "CHOP" and bb_b <= 0.15 and rsi <= (rsi_cap or 42.0)
+    return rsi <= (rsi_cap or 38.0) and bb_b <= 0.25
 
 
 def backtest_strategy(
@@ -134,7 +134,7 @@ def backtest_strategy(
             continue
 
         ind = compute_indicators(candles[max(0, i - 200) : i + 1])
-        if _entry_signal(sid, ind):
+        if _entry_signal(sid, ind, spec):
             bid_p = bar["close"] * (1.0 - disc)
             pending_bid = {"price": bid_p, "age": 0}
 

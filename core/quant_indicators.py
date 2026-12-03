@@ -218,3 +218,144 @@ def compute_indicators(candles: List[Dict[str, float]]) -> Dict[str, Any]:
         "support_72h": round(min(c["low"] for c in recent72), 2),
         "resistance_72h": round(max(c["high"] for c in recent72), 2),
     }
+
+
+def resample_ohlcv(candles_1h: List[Dict[str, float]], bucket_sec: int = 14400) -> List[Dict[str, float]]:
+    """Resamples 1H candles into 4H (14400s) or 1D (86400s) bars without extra HTTP calls."""
+    if not candles_1h:
+        return []
+    buckets: Dict[int, List[Dict[str, float]]] = {}
+    for c in candles_1h:
+        b = (int(c["ts"]) // bucket_sec) * bucket_sec
+        buckets.setdefault(b, []).append(c)
+    out: List[Dict[str, float]] = []
+    for b_ts in sorted(buckets.keys()):
+        grp = buckets[b_ts]
+        out.append({
+            "ts": b_ts,
+            "open": grp[0]["open"],
+            "high": max(x["high"] for x in grp),
+            "low": min(x["low"] for x in grp),
+            "close": grp[-1]["close"],
+            "volume": sum(x["volume"] for x in grp),
+        })
+    return out
+
+
+def fetch_multi_timeframe_indicators(pair: str) -> Dict[str, Any]:
+    """Fetches 1H (30d) + 1D (90d) Indodax candles and derives 4H via resampling."""
+    c1h = fetch_indodax_ohlcv(pair, tf="60", days=30)
+    c4h = resample_ohlcv(c1h, 14400)
+    c1d = fetch_indodax_ohlcv(pair, tf="1D", days=90)
+    i1h = compute_indicators(c1h)
+    i4h = compute_indicators(c4h)
+    i1d = compute_indicators(c1d)
+
+    t4 = i4h.get("trend", "CHOP")
+    t1d = i1d.get("trend", "CHOP")
+    rsi1h = float(i1h.get("rsi14", 50.0))
+    if t4 == "UPTREND" and t1d == "UPTREND":
+        confluence = "BULLISH_ALIGNED"
+    elif t4 == "DOWNTREND" and t1d == "DOWNTREND":
+        confluence = "OVERSOLD_REVERSAL" if (rsi1h <= 32.0 and i1h.get("macd_turning_up")) else "BEARISH_ALIGNED"
+    else:
+        confluence = "MIXED_CHOP"
+
+    natr_4h = float(i4h.get("atr_pct") or 1.5)
+    vol_regime = "LOW_VOL" if natr_4h < 0.7 else ("HIGH_VOL_SHOCK" if natr_4h > 3.5 else "NORMAL_VOL")
+    return {"1h": i1h, "4h": i4h, "1d": i1d, "mtf_confluence": confluence, "vol_regime": vol_regime}
+
+
+def fetch_orderbook_walls(pair: str, levels: int = 20, tick: float = 1000.0) -> Dict[str, Any]:
+    """Detects strongest Indodax Bid Wall (0.15%-1.0% below best_bid) & Sell Wall blocking."""
+    clean_pair = pair.lower().replace("_", "")
+    data = _http_get_json(f"https://indodax.com/api/depth/{clean_pair}", timeout=6)
+    buys = (data.get("buy") or [])[:levels] if isinstance(data, dict) else []
+    sells = (data.get("sell") or [])[:levels] if isinstance(data, dict) else []
+    if not buys or not sells:
+        return {"bid_wall_price": 0.0, "bid_wall_idr": 0.0, "suggested_bid_price": 0.0, "sell_wall_blocking": False, "obi": 0.0, "spread_pct": 0.0}
+
+    best_bid = float(buys[0][0])
+    best_ask = float(sells[0][0])
+    spread_pct = ((best_ask - best_bid) / best_bid * 100.0) if best_bid > 0 else 0.0
+    bid_vol = sum(float(p) * float(q) for p, q in buys[:10])
+    ask_vol = sum(float(p) * float(q) for p, q in sells[:10])
+    obi = (bid_vol - ask_vol) / max(1.0, bid_vol + ask_vol)
+
+    band_hi, band_lo = best_bid * 0.9985, best_bid * 0.990
+    best_wall_p, best_wall_idr = 0.0, 0.0
+    for p_s, q_s in buys:
+        p, q = float(p_s), float(q_s)
+        if band_lo <= p <= band_hi and (p * q) > best_wall_idr:
+            best_wall_p, best_wall_idr = p, p * q
+
+    suggested_bid = min(best_bid, best_ask - tick, best_wall_p + tick) if best_wall_p > 0 else round(best_bid * 0.997, 2)
+    sell_wall_blocking = ask_vol > 2.5 * max(1.0, bid_vol)
+    return {
+        "bid_wall_price": best_wall_p,
+        "bid_wall_idr": round(best_wall_idr, 2),
+        "suggested_bid_price": round(suggested_bid, 2),
+        "sell_wall_blocking": sell_wall_blocking,
+        "obi": round(obi, 4),
+        "spread_pct": round(spread_pct, 4),
+    }
+
+
+def fetch_macro_snapshot() -> Dict[str, Any]:
+    """Fetches Binance Funding, Open Interest 24h delta, ETH/BTC 24h %, and Indodax USDT_IDR 24h %."""
+    funding = fetch_binance_funding("BTCUSDT")
+    oi_chg_pct, oi_now = 0.0, 0.0
+    try:
+        oi_hist = _http_get_json("https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit=24", timeout=6)
+        if isinstance(oi_hist, list) and len(oi_hist) >= 2:
+            oi_first = float(oi_hist[0].get("sumOpenInterest") or 0.0)
+            oi_now = float(oi_hist[-1].get("sumOpenInterest") or 0.0)
+            if oi_first > 0:
+                oi_chg_pct = round((oi_now - oi_first) / oi_first * 100.0, 2)
+    except Exception:
+        pass
+
+    eth_btc_24h_pct = 0.0
+    try:
+        eb = _http_get_json("https://api.binance.com/api/v3/ticker/24hr?symbol=ETHBTC", timeout=6)
+        if isinstance(eb, dict):
+            eth_btc_24h_pct = round(float(eb.get("priceChangePercent") or 0.0), 2)
+    except Exception:
+        pass
+
+    usdt_idr_24h_pct, usdt_idr_last = 0.0, 0.0
+    try:
+        uc = fetch_indodax_ohlcv("usdt_idr", tf="240", days=3)
+        if len(uc) >= 7:
+            usdt_idr_last = uc[-1]["close"]
+            prev = uc[-7]["close"]
+            if prev > 0:
+                usdt_idr_24h_pct = round((usdt_idr_last - prev) / prev * 100.0, 2)
+    except Exception:
+        pass
+
+    return {
+        "funding_rate_pct": funding.get("funding_rate_pct", 0.0),
+        "crowding": funding.get("crowding", "NEUTRAL"),
+        "oi_btc": round(oi_now, 2),
+        "oi_24h_pct": oi_chg_pct,
+        "eth_btc_24h_pct": eth_btc_24h_pct,
+        "usdt_idr_last": usdt_idr_last,
+        "usdt_idr_24h_pct": usdt_idr_24h_pct,
+    }
+
+
+def compute_pairwise_correlation(closes_a: List[float], closes_b: List[float], window: int = 24) -> float:
+    n = min(len(closes_a), len(closes_b))
+    if n < window + 1:
+        return 0.0
+    ra = [(closes_a[i] - closes_a[i - 1]) / closes_a[i - 1] for i in range(n - window, n) if closes_a[i - 1] > 0]
+    rb = [(closes_b[i] - closes_b[i - 1]) / closes_b[i - 1] for i in range(n - window, n) if closes_b[i - 1] > 0]
+    m = min(len(ra), len(rb))
+    if m < 5:
+        return 0.0
+    ra, rb = ra[-m:], rb[-m:]
+    ma, mb = sum(ra) / m, sum(rb) / m
+    num = sum((a - ma) * (b - mb) for a, b in zip(ra, rb))
+    den = math.sqrt(sum((a - ma) ** 2 for a in ra) * sum((b - mb) ** 2 for b in rb))
+    return round(num / den, 3) if den > 0 else 0.0

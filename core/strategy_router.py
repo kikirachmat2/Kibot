@@ -225,8 +225,12 @@ class StrategyRouter:
         if int(coin.get("consecutive_losses") or 0) >= 3:
             return None
 
-        gate_data = self._read_gate_safe() if hasattr(self, "_read_gate_safe") else {}
+        gate_data = self._read_gate_safe()
+        if str(gate_data.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE":
+            return None
         sym = pair.replace("_idr", "").upper()
+        if sym != "BTC" and gate_data.get("allow_altcoins") is False:
+            return None
         blacklist = {str(x).upper() for x in (gate_data.get("coin_blacklist") or [])}
         if sym in blacklist:
             return None
@@ -423,6 +427,19 @@ class StrategyRouter:
             )
             conn.commit()
         return {"accepted": status == "SHADOW_TRIAL", "status": status, "reason": reason_str}
+
+    def _read_gate_safe(self) -> Dict[str, Any]:
+        for gp in (
+            os.getenv("KIBOT_GATE_PATH"),
+            "/home/ubuntu/zura-core/gates/kibot_gate.json",
+            os.path.expanduser("~/Documents/Web Develop/Personal AI/gates/kibot_gate.json"),
+        ):
+            if gp and os.path.exists(gp):
+                try:
+                    return json.loads(open(gp, "r", encoding="utf-8").read())
+                except Exception:
+                    return {}
+        return {}
 
     def sync_proposals_from_gate(self) -> int:
         gate_candidates = [
