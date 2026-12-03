@@ -626,8 +626,6 @@ class SatelliteSwingManager:
             trials = conn.execute(
                 "SELECT strategy_id, spec_json FROM strategy_sandbox WHERE status = 'SHADOW_TRIAL'"
             ).fetchall()
-            if not trials:
-                return 0
             open_shadow = {
                 str(r["strategy_name"])
                 for r in conn.execute(
@@ -642,13 +640,19 @@ class SatelliteSwingManager:
             ]
         placed = 0
         f_b = IDR_BUY_FEES.maker_pct / 100.0
-        for tr in trials:
-            sid = str(tr["strategy_id"])
+
+        # Always run parallel shadow trials across all 4 built-in tactical strategies + sandbox trials
+        trial_specs: List[tuple] = [
+            (str(tr["strategy_id"]), json.loads(tr["spec_json"]))
+            for tr in trials
+            if tr["spec_json"]
+        ]
+        for builtin_id in ("DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK", "RANGE_GRID_HARVESTER", "CAPITULATION_SNIPER"):
+            if all(sid != builtin_id for sid, _ in trial_specs):
+                trial_specs.append((builtin_id, None))
+
+        for sid, spec in trial_specs:
             if sid in open_shadow:
-                continue
-            try:
-                spec = json.loads(tr["spec_json"])
-            except Exception:
                 continue
             for coin in coins:
                 cand = self.strategy_router._score_coin_for_strategy(

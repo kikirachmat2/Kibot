@@ -1,0 +1,220 @@
+"""
+Module: core.quant_indicators
+Pure-Python stdlib technical & microstructure indicators (Freqtrade-inspired, zero pandas/numpy bloat).
+Supports:
+- Indodax TradingView OHLCV history_v2
+- Indodax Orderbook Imbalance (OBI)
+- Binance Futures Funding Rate
+- EMA, Wilder RSI, MACD, Bollinger Bands, Wilder ATR, Volume Z-Score
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+import urllib.request
+from typing import Any, Dict, List
+
+
+def _http_get_json(url: str, timeout: int = 8) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_indodax_ohlcv(pair: str, tf: str = "60", days: int = 30) -> List[Dict[str, float]]:
+    sym = pair.split("_")[0].upper() + "IDR"
+    now_ts = int(time.time())
+    from_ts = now_ts - int(days) * 86400
+    url = f"https://indodax.com/tradingview/history_v2?symbol={sym}&tf={tf}&from={from_ts}&to={now_ts}"
+    raw = _http_get_json(url, timeout=10)
+    if not isinstance(raw, list):
+        return []
+    candles: List[Dict[str, float]] = []
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        try:
+            candles.append({
+                "ts": int(row["Time"]),
+                "open": float(row["Open"]),
+                "high": float(row["High"]),
+                "low": float(row["Low"]),
+                "close": float(row["Close"]),
+                "volume": float(row.get("Volume") or 0.0),
+            })
+        except Exception:
+            continue
+    candles.sort(key=lambda x: x["ts"])
+    return candles
+
+
+def fetch_orderbook_imbalance(pair: str, levels: int = 10) -> Dict[str, float]:
+    clean_pair = pair.lower().replace("_", "")
+    url = f"https://indodax.com/api/depth/{clean_pair}"
+    data = _http_get_json(url, timeout=6)
+    buys = (data.get("buy") or [])[:levels] if isinstance(data, dict) else []
+    sells = (data.get("sell") or [])[:levels] if isinstance(data, dict) else []
+    bid_vol = sum(float(p) * float(q) for p, q in buys)
+    ask_vol = sum(float(p) * float(q) for p, q in sells)
+    best_bid = float(buys[0][0]) if buys else 0.0
+    best_ask = float(sells[0][0]) if sells else 0.0
+    spread_pct = ((best_ask - best_bid) / best_bid * 100.0) if best_bid > 0 and best_ask > 0 else 0.0
+    obi = (bid_vol - ask_vol) / max(1.0, bid_vol + ask_vol)
+    return {
+        "bid_vol_idr": round(bid_vol, 2),
+        "ask_vol_idr": round(ask_vol, 2),
+        "obi": round(obi, 4),
+        "spread_pct": round(spread_pct, 4),
+    }
+
+
+def fetch_binance_funding(symbol: str = "BTCUSDT") -> Dict[str, Any]:
+    url = f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={symbol.upper()}"
+    data = _http_get_json(url, timeout=6)
+    rate = float(data.get("lastFundingRate") or 0.0) if isinstance(data, dict) else 0.0
+    mark = float(data.get("markPrice") or 0.0) if isinstance(data, dict) else 0.0
+    rate_pct = round(rate * 100.0, 4)
+    if rate_pct >= 0.03:
+        crowding = "OVERLEVERAGED_LONG"
+    elif rate_pct <= -0.01:
+        crowding = "SHORT_SQUEEZE_SETUP"
+    else:
+        crowding = "NEUTRAL"
+    return {"funding_rate_pct": rate_pct, "mark_price_usd": round(mark, 2), "crowding": crowding}
+
+
+def ema_series(values: List[float], period: int) -> List[float]:
+    if not values:
+        return []
+    k = 2.0 / (period + 1.0)
+    out = [float(values[0])]
+    for v in values[1:]:
+        out.append(float(v) * k + out[-1] * (1.0 - k))
+    return out
+
+
+def rsi_wilder(closes: List[float], period: int = 14) -> float:
+    if len(closes) < period + 1:
+        return 50.0
+    gains: List[float] = []
+    losses: List[float] = []
+    for i in range(1, period + 1):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(0.0, diff))
+        losses.append(max(0.0, -diff))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    for i in range(period + 1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(0.0, diff)) / period
+        avg_loss = (avg_loss * (period - 1) + max(0.0, -diff)) / period
+    if avg_loss == 0.0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def macd(closes: List[float], fast: int = 12, slow: int = 26, signal: int = 9) -> Dict[str, Any]:
+    if len(closes) < slow + signal:
+        return {"macd": 0.0, "signal": 0.0, "hist": 0.0, "turning_up": False}
+    ema_f = ema_series(closes, fast)
+    ema_s = ema_series(closes, slow)
+    macd_line = [f - s for f, s in zip(ema_f, ema_s)]
+    sig_line = ema_series(macd_line, signal)
+    hist_now = macd_line[-1] - sig_line[-1]
+    hist_prev = macd_line[-2] - sig_line[-2]
+    return {
+        "macd": round(macd_line[-1], 4),
+        "signal": round(sig_line[-1], 4),
+        "hist": round(hist_now, 4),
+        "turning_up": hist_now > hist_prev,
+    }
+
+
+def bollinger_bands(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, float]:
+    if len(closes) < period:
+        c = closes[-1] if closes else 0.0
+        return {"upper": c, "mid": c, "lower": c, "pct_b": 0.5}
+    window = closes[-period:]
+    mid = sum(window) / period
+    var = sum((x - mid) ** 2 for x in window) / period
+    std = math.sqrt(var)
+    upper = mid + mult * std
+    lower = mid - mult * std
+    width = upper - lower
+    pct_b = (closes[-1] - lower) / width if width > 0 else 0.5
+    return {"upper": round(upper, 2), "mid": round(mid, 2), "lower": round(lower, 2), "pct_b": round(pct_b, 4)}
+
+
+def atr_wilder(candles: List[Dict[str, float]], period: int = 14) -> float:
+    if len(candles) < period + 1:
+        return 0.0
+    trs: List[float] = []
+    for i in range(1, len(candles)):
+        h = candles[i]["high"]
+        l = candles[i]["low"]
+        pc = candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atr = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / period
+    return round(atr, 4)
+
+
+def volume_zscore(volumes: List[float], period: int = 20) -> float:
+    if len(volumes) < period:
+        return 0.0
+    win = volumes[-period:]
+    mean = sum(win) / period
+    std = math.sqrt(sum((v - mean) ** 2 for v in win) / period)
+    if std <= 0:
+        return 0.0
+    return round((volumes[-1] - mean) / std, 3)
+
+
+def compute_indicators(candles: List[Dict[str, float]]) -> Dict[str, Any]:
+    if not candles:
+        return {"bars_count": 0}
+    closes = [c["close"] for c in candles]
+    vols = [c["volume"] for c in candles]
+    close = closes[-1]
+    e9 = ema_series(closes, 9)[-1]
+    e21 = ema_series(closes, 21)[-1]
+    e50 = ema_series(closes, 50)[-1]
+    e200 = ema_series(closes, min(200, len(closes)))[-1]
+
+    if e9 > e21 > e50:
+        trend = "UPTREND"
+    elif e9 < e21 < e50:
+        trend = "DOWNTREND"
+    else:
+        trend = "CHOP"
+
+    m = macd(closes)
+    bb = bollinger_bands(closes)
+    atr14 = atr_wilder(candles, 14)
+    atr_pct = round((atr14 / close) * 100.0, 3) if close > 0 else 0.0
+    recent72 = candles[-72:]
+    return {
+        "bars_count": len(candles),
+        "close": round(close, 2),
+        "ema9": round(e9, 2),
+        "ema21": round(e21, 2),
+        "ema50": round(e50, 2),
+        "ema200": round(e200, 2),
+        "trend": trend,
+        "rsi14": rsi_wilder(closes, 14),
+        "macd_hist": m["hist"],
+        "macd_turning_up": m["turning_up"],
+        "bb_upper": bb["upper"],
+        "bb_mid": bb["mid"],
+        "bb_lower": bb["lower"],
+        "bb_pct_b": bb["pct_b"],
+        "atr14": atr14,
+        "atr_pct": atr_pct,
+        "vol_zscore": volume_zscore(vols, 20),
+        "support_72h": round(min(c["low"] for c in recent72), 2),
+        "resistance_72h": round(max(c["high"] for c in recent72), 2),
+    }
