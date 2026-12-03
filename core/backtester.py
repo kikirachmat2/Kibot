@@ -99,19 +99,21 @@ def backtest_strategy(
         if open_pos is not None:
             open_pos["bars"] += 1
             entry_p = open_pos["entry"]
-            open_pos["peak"] = max(open_pos["peak"], bar["high"])
+            prev_peak = open_pos["peak"]
             tp_p = entry_p * (1.0 + tp_pct)
             exit_p: Optional[float] = None
 
             if bar["high"] >= tp_p:
                 exit_p = tp_p
-            elif open_pos["peak"] >= entry_p * (1.0 + trail_trig):
+            elif prev_peak >= entry_p * (1.0 + trail_trig):
                 floor_p = entry_p * (1.0 + trail_floor)
-                trail_stop = max(floor_p, open_pos["peak"] * 0.992)
+                trail_stop = max(floor_p, prev_peak * 0.992)
                 if bar["low"] <= trail_stop:
                     exit_p = trail_stop
             elif open_pos["bars"] >= be_bars and bar["high"] >= entry_p * (1.0 + maker_fee_rt + 0.002):
                 exit_p = entry_p * (1.0 + maker_fee_rt + 0.002)
+
+            open_pos["peak"] = max(prev_peak, bar["high"])
 
             if exit_p is not None:
                 gross_roi = (exit_p - entry_p) / entry_p
@@ -127,7 +129,7 @@ def backtest_strategy(
         if pending_bid is not None:
             pending_bid["age"] += 1
             if bar["low"] <= pending_bid["price"]:
-                open_pos = {"entry": pending_bid["price"], "peak": bar["high"], "bars": 0}
+                open_pos = {"entry": pending_bid["price"], "peak": pending_bid["price"], "bars": 0}
                 pending_bid = None
             elif pending_bid["age"] >= ttl_bars:
                 pending_bid = None
@@ -149,7 +151,7 @@ def backtest_strategy(
     gross_win = sum(r for r in closed_rois if r > 0)
     gross_loss = abs(sum(r for r in closed_rois if r <= 0))
     pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (9.99 if gross_win > 0 else 0.0)
-    net_roi_total = round(sum(closed_rois), 2)
+    net_roi_total = round(((equity / notional_idr) - 1.0) * 100.0, 2) if notional_idr > 0 else 0.0
     win_rate = round((wins / n) * 100.0, 1) if n > 0 else 0.0
     avg_r = (sum(closed_rois) / n) if n > 0 else 0.0
     std_r = math.sqrt(sum((r - avg_r) ** 2 for r in closed_rois) / n) if n > 1 else 1.0

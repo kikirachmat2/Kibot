@@ -61,7 +61,8 @@ class KPITracker:
                 """
                 SELECT net_profit_idr, buy_fee_idr, sell_fee_idr
                 FROM satellite_positions
-                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE')
+                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE', 'CLOSED_MFE')
+                ORDER BY id DESC
                 """
             ).fetchall()
             open_sat_cost = conn.execute(
@@ -73,6 +74,25 @@ class KPITracker:
             ).fetchone()[0]
 
             closed_count = len(closed)
+            consecutive_losses = 0
+            for r in closed:
+                if float(r["net_profit_idr"] or 0.0) < 0.0:
+                    consecutive_losses += 1
+                else:
+                    break
+            free_idr = 0.0
+            try:
+                free_idr_row = conn.execute("SELECT total_amount FROM positions WHERE asset = 'IDR'").fetchone()
+                free_idr = float(free_idr_row[0] if free_idr_row else 0.0)
+            except Exception:
+                free_idr = 0.0
+            if free_idr <= 0.0:
+                try:
+                    bal_raw = self.db.get_state("last_balance_snapshot", "{}")
+                    bal = json.loads(bal_raw or "{}")
+                    free_idr = float(bal.get("free_idr") or bal.get("IDR") or 0.0)
+                except Exception:
+                    free_idr = 0.0
             wins = sum(1 for r in closed if float(r["net_profit_idr"] or 0.0) > 0)
             realized_net = round(sum(float(r["net_profit_idr"] or 0.0) for r in closed), 2)
             total_fees = round(sum(float(r["buy_fee_idr"] or 0.0) + float(r["sell_fee_idr"] or 0.0) for r in closed), 2)
@@ -170,6 +190,8 @@ class KPITracker:
             "total_equity_idr": round(total_equity, 2),
             "core_equity_idr": core_equity,
             "satellite_equity_idr": sat_equity,
+            "free_idr": round(free_idr, 2),
+            "consecutive_losses": consecutive_losses,
             "profit_take_reserve_idr": round(pt_reserve, 2),
             "realized_net_profit_idr": realized_net,
             "unrealized_pnl_pct": round(unrealized_pnl_pct, 2),

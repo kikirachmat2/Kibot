@@ -31,19 +31,37 @@ def get_target_weights() -> Tuple[float, float]:
         if gp and Path(gp).exists():
             try:
                 gate_data = json.loads(Path(gp).read_text(encoding="utf-8"))
+                shield_mode = str(gate_data.get("drawdown_shield_mode") or "NORMAL_STABLE")
+                allow_alt = gate_data.get("allow_altcoins")
+                if allow_alt is False or shield_mode == "CRITICAL_DEFENSE":
+                    return 1.0, 0.0
                 intel = gate_data.get("indodax_intel") or {}
                 alloc = intel.get("target_allocation") or {}
                 if "BTC" in alloc and "ETH" in alloc:
-                    return _normalize_weights(float(alloc["BTC"]), float(alloc["ETH"]))
+                    btc_w, eth_w = _normalize_weights(float(alloc["BTC"]), float(alloc["ETH"]))
+                    if shield_mode == "CAUTIOUS_SHIELD" and eth_w > 0.15:
+                        return 0.85, 0.15
+                    return btc_w, eth_w
             except Exception:
                 pass
+            break
 
     env_btc = os.getenv("TARGET_BTC_PCT")
     env_eth = os.getenv("TARGET_ETH_PCT")
     if env_btc is not None or env_eth is not None:
         try:
-            btc = float(env_btc) if env_btc is not None else (1.0 - float(env_eth))
-            eth = float(env_eth) if env_eth is not None else (1.0 - btc)
+            if env_btc is not None and env_eth is not None:
+                btc, eth = float(env_btc), float(env_eth)
+            elif env_btc is not None:
+                btc = float(env_btc)
+                if btc > 1.0:
+                    btc /= 100.0
+                eth = 1.0 - btc
+            else:
+                eth = float(env_eth)
+                if eth > 1.0:
+                    eth /= 100.0
+                btc = 1.0 - eth
             return _normalize_weights(btc, eth)
         except (TypeError, ValueError):
             pass

@@ -104,6 +104,8 @@ CREATE TABLE IF NOT EXISTS satellite_positions (
     regime_at_entry TEXT,
     range_pos_at_entry REAL,
     be_days INTEGER NOT NULL DEFAULT 14,
+    highest_price REAL NOT NULL DEFAULT 0.0,
+    mfe_stop_price REAL NOT NULL DEFAULT 0.0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );

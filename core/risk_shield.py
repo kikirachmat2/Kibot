@@ -11,6 +11,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+try:
+    from config.fees import ROUNDTRIP_MAKER_MAKER_PCT
+    DEFAULT_MAKER_FEE_RT = ROUNDTRIP_MAKER_MAKER_PCT / 100.0
+except Exception:
+    DEFAULT_MAKER_FEE_RT = 0.004322
+
 
 def compute_atr_position_scale(
     atr_pct: float,
@@ -33,7 +39,7 @@ def evaluate_correlation_guard(
     if clean_pair == "btc_idr":
         return {"allowed": True, "reason": "BTC_EXEMPT"}
     trend = str(btc_4h_trend or "CHOP").upper()
-    rsi = float(btc_rsi14 or 50.0)
+    rsi = 50.0 if btc_rsi14 is None else float(btc_rsi14)
     corr = float(alt_btc_corr or 0.0)
     if trend == "DOWNTREND" and rsi < 38.0:
         return {"allowed": False, "reason": f"BTC_4H_DOWNTREND_RSI_{rsi:.1f}"}
@@ -81,7 +87,7 @@ def compute_mfe_trailing_stop(
     entry_price: float,
     peak_price: float,
     atr_pct: float = 1.5,
-    maker_fee_rt: float = 0.004322,
+    maker_fee_rt: float = DEFAULT_MAKER_FEE_RT,
 ) -> Optional[float]:
     entry = float(entry_price or 0.0)
     peak = float(peak_price or 0.0)

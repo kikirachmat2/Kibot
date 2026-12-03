@@ -14,7 +14,7 @@ import json
 import math
 import time
 import urllib.request
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 def _http_get_json(url: str, timeout: int = 8) -> Any:
@@ -24,7 +24,8 @@ def _http_get_json(url: str, timeout: int = 8) -> Any:
 
 
 def fetch_indodax_ohlcv(pair: str, tf: str = "60", days: int = 30) -> List[Dict[str, float]]:
-    sym = pair.split("_")[0].upper() + "IDR"
+    clean = pair.upper().replace("_", "")
+    sym = clean if clean.endswith("IDR") else clean + "IDR"
     now_ts = int(time.time())
     from_ts = now_ts - int(days) * 86400
     url = f"https://indodax.com/tradingview/history_v2?symbol={sym}&tf={tf}&from={from_ts}&to={now_ts}"
@@ -266,17 +267,34 @@ def fetch_multi_timeframe_indicators(pair: str) -> Dict[str, Any]:
     return {"1h": i1h, "4h": i4h, "1d": i1d, "mtf_confluence": confluence, "vol_regime": vol_regime}
 
 
-def fetch_orderbook_walls(pair: str, levels: int = 20, tick: float = 1000.0) -> Dict[str, Any]:
+def fetch_orderbook_walls(pair: str, levels: int = 20, tick: Optional[float] = None) -> Dict[str, Any]:
     """Detects strongest Indodax Bid Wall (0.15%-1.0% below best_bid) & Sell Wall blocking."""
+    empty = {
+        "bid_wall_price": 0.0,
+        "bid_wall_idr": 0.0,
+        "suggested_bid_price": 0.0,
+        "sell_wall_blocking": False,
+        "obi": 0.0,
+        "spread_pct": 0.0,
+    }
     clean_pair = pair.lower().replace("_", "")
-    data = _http_get_json(f"https://indodax.com/api/depth/{clean_pair}", timeout=6)
+    try:
+        data = _http_get_json(f"https://indodax.com/api/depth/{clean_pair}", timeout=6)
+    except Exception:
+        return empty
     buys = (data.get("buy") or [])[:levels] if isinstance(data, dict) else []
     sells = (data.get("sell") or [])[:levels] if isinstance(data, dict) else []
     if not buys or not sells:
-        return {"bid_wall_price": 0.0, "bid_wall_idr": 0.0, "suggested_bid_price": 0.0, "sell_wall_blocking": False, "obi": 0.0, "spread_pct": 0.0}
+        return empty
 
     best_bid = float(buys[0][0])
     best_ask = float(sells[0][0])
+    if best_bid <= 0 or best_ask <= 0:
+        return empty
+    if tick is None or float(tick) <= 0:
+        safe_tick = 1000.0 if best_bid >= 1_000_000 else (1.0 if best_bid >= 100 else 0.01)
+    else:
+        safe_tick = max(1e-8, float(tick))
     spread_pct = ((best_ask - best_bid) / best_bid * 100.0) if best_bid > 0 else 0.0
     bid_vol = sum(float(p) * float(q) for p, q in buys[:10])
     ask_vol = sum(float(p) * float(q) for p, q in sells[:10])
@@ -289,12 +307,13 @@ def fetch_orderbook_walls(pair: str, levels: int = 20, tick: float = 1000.0) -> 
         if band_lo <= p <= band_hi and (p * q) > best_wall_idr:
             best_wall_p, best_wall_idr = p, p * q
 
-    suggested_bid = min(best_bid, best_ask - tick, best_wall_p + tick) if best_wall_p > 0 else round(best_bid * 0.997, 2)
+    ask_minus_tick = (best_ask - safe_tick) if (best_ask - safe_tick) > 0 else best_bid
+    suggested_bid = min(best_bid, ask_minus_tick, best_wall_p + safe_tick) if best_wall_p > 0 else round(best_bid * 0.997, 2)
     sell_wall_blocking = ask_vol > 2.5 * max(1.0, bid_vol)
     return {
         "bid_wall_price": best_wall_p,
         "bid_wall_idr": round(best_wall_idr, 2),
-        "suggested_bid_price": round(suggested_bid, 2),
+        "suggested_bid_price": round(max(0.0, suggested_bid), 2),
         "sell_wall_blocking": sell_wall_blocking,
         "obi": round(obi, 4),
         "spread_pct": round(spread_pct, 4),
@@ -303,7 +322,11 @@ def fetch_orderbook_walls(pair: str, levels: int = 20, tick: float = 1000.0) -> 
 
 def fetch_macro_snapshot() -> Dict[str, Any]:
     """Fetches Binance Funding, Open Interest 24h delta, ETH/BTC 24h %, and Indodax USDT_IDR 24h %."""
-    funding = fetch_binance_funding("BTCUSDT")
+    funding: Dict[str, Any] = {"funding_rate_pct": 0.0, "crowding": "NEUTRAL"}
+    try:
+        funding = fetch_binance_funding("BTCUSDT")
+    except Exception:
+        pass
     oi_chg_pct, oi_now = 0.0, 0.0
     try:
         oi_hist = _http_get_json("https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit=24", timeout=6)

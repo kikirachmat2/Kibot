@@ -48,6 +48,19 @@ def _first_existing(paths) -> Optional[Path]:
     return None
 
 
+def read_zura_gate() -> Dict[str, Any]:
+    """Safely read kibot_gate.json from candidate paths; returns {} if missing/unreadable."""
+    env_gp = os.getenv("KIBOT_GATE_PATH")
+    gate_path = Path(env_gp) if (env_gp and Path(env_gp).exists()) else _first_existing(CANDIDATE_GATE_PATHS)
+    if not gate_path:
+        return {}
+    try:
+        data = json.loads(gate_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def is_system_paused() -> bool:
     verified_clean = False
 

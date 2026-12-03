@@ -43,7 +43,7 @@ def test_all_5_strategies_and_regime_weights(tmp_path):
     assert c_bull["pair"] == "ETH_IDR"
 
 
-def test_zura_sandbox_safety_gate_and_shadow_graduation(tmp_path):
+def test_zura_sandbox_safety_gate_and_shadow_graduation(tmp_path, monkeypatch):
     db = Database(str(tmp_path / "sb.db"))
     kb = MarketKnowledgeBase(db)
     router = StrategyRouter(db, kb)
@@ -88,4 +88,9 @@ def test_zura_sandbox_safety_gate_and_shadow_graduation(tmp_path):
             "UPDATE strategy_sandbox SET shadow_trades = 3, shadow_wins = 3, shadow_net_profit_idr = 6000.0, shadow_net_roi_pct = 4.0 WHERE strategy_id = 'ZURA_EXP_GOOD'"
         )
         conn.commit()
+    assert router.evaluate_shadow_graduation("ZURA_EXP_GOOD") == "AWAITING_ZURA_APPROVAL"
+    import json
+    gate_file = tmp_path / "kibot_gate.json"
+    gate_file.write_text(json.dumps({"approved_live_strategies": ["ZURA_EXP_GOOD"]}), encoding="utf-8")
+    monkeypatch.setenv("KIBOT_GATE_PATH", str(gate_file))
     assert router.evaluate_shadow_graduation("ZURA_EXP_GOOD") == "LIVE_ELIGIBLE"

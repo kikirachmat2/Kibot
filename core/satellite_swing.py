@@ -6,14 +6,30 @@ Supports full lifecycle:
   -> sweep_core_profits -> execute_entries (via StrategyRouter) + Shadow Trial ticks.
 """
 
+import asyncio
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from config.fees import IDR_BUY_FEES, IDR_SELL_FEES
 from config.settings import settings
+from core.quant_indicators import (
+    compute_indicators,
+    compute_pairwise_correlation,
+    fetch_indodax_ohlcv,
+    fetch_orderbook_walls,
+    resample_ohlcv,
+)
+from core.risk_shield import (
+    compute_atr_position_scale,
+    compute_mfe_trailing_stop,
+    evaluate_correlation_guard,
+)
 from ingestion.indodax_client import IndodaxClient
-from intelligence.zura_gatekeeper import consult_zura_for_trade
+from intelligence.zura_gatekeeper import consult_zura_for_trade, read_zura_gate
+
+logger = logging.getLogger("kibot.satellite_swing")
 
 
 class SatelliteSwingManager:
@@ -39,6 +55,7 @@ class SatelliteSwingManager:
             self.portfolio = portfolio_or_client
             self.client = indodax_client
             self.reporter = reporter
+        self.settings = settings_override or settings
         self.paper_mode = paper_mode
         self.market_kb = market_kb
         self.strategy_router = strategy_router
@@ -227,7 +244,8 @@ class SatelliteSwingManager:
             asset = str(pos["asset"]).upper()
             status = str(pos["status"])
             is_shadow = int(pos.get("is_shadow") or 0) == 1
-            is_paper = int(pos.get("is_paper") or 1) == 1 or is_shadow or self.paper_mode
+            raw_is_paper = pos.get("is_paper")
+            is_paper = (True if raw_is_paper is None else int(raw_is_paper) == 1) or is_shadow or self.paper_mode
             tid = pair.lower()
             cid = tid.replace("_", "")
             t = tickers.get(tid) or tickers.get(cid) or {}
@@ -287,10 +305,10 @@ class SatelliteSwingManager:
                             """
                             UPDATE satellite_positions
                             SET status = 'TP_PENDING', tp_order_id = ?, notional_idr = ?, buy_fee_idr = ?,
-                                total_cost_idr = ?, filled_at = ?, updated_at = CURRENT_TIMESTAMP
+                                total_cost_idr = ?, highest_price = ?, filled_at = ?, updated_at = CURRENT_TIMESTAMP
                             WHERE id = ?
                             """,
-                            (tp_oid, notional, buy_fee, total_cost, now_iso, pid),
+                            (tp_oid, notional, buy_fee, total_cost, max(entry_p, last_p), now_iso, pid),
                         )
                         conn.commit()
                     continue
@@ -303,7 +321,7 @@ class SatelliteSwingManager:
                         if exp_dt.tzinfo is None:
                             exp_dt = exp_dt.replace(tzinfo=timezone.utc)
                     except Exception:
-                        exp_dt = now_dt + timedelta(hours=1)
+                        exp_dt = now_dt
                     if now_dt >= exp_dt:
                         if not is_paper and buy_oid:
                             try:
@@ -311,8 +329,9 @@ class SatelliteSwingManager:
                                 if str(st.get("status") or "").upper() in ("FILLED", "CLOSED"):
                                     continue
                                 await self.client.cancel_order(pair, str(buy_oid))
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning(f"Live BUY_PENDING cancel/status failed for {pair} ({buy_oid}): {exc}")
+                                continue
                         if not is_shadow:
                             self.add_dry_powder(float(pos["total_cost_idr"]))
                         with self.db.get_connection() as conn:
@@ -367,6 +386,15 @@ class SatelliteSwingManager:
                     core_split = 0.0
                     sat_split = 0.0
                     if not is_shadow:
+                        sname = str(pos.get("strategy_name") or "")
+                        with self.db.get_connection() as conn:
+                            sb = conn.execute("SELECT live_trades, live_wins, live_net_profit_idr FROM strategy_sandbox WHERE strategy_id = ?", (sname,)).fetchone()
+                            if sb:
+                                conn.execute(
+                                    "UPDATE strategy_sandbox SET live_trades = ?, live_wins = ?, live_net_profit_idr = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                                    (int(sb["live_trades"] or 0) + 1, int(sb["live_wins"] or 0) + (1 if net_profit > 0 else 0), round(float(sb["live_net_profit_idr"] or 0.0) + net_profit, 2), sname),
+                                )
+                                conn.commit()
                         if self.portfolio is not None:
                             self.portfolio.record_trade(
                                 pair=pair.lower(),
@@ -426,6 +454,105 @@ class SatelliteSwingManager:
                         conn.commit()
                     continue
 
+                # MFE Trailing Profit Lock (live + shadow)
+                prev_peak = float(pos.get("highest_price") or 0.0)
+                new_peak = max(prev_peak, float(pos["entry_price"]), last_p, best_bid)
+                if new_peak > prev_peak:
+                    with self.db.get_connection() as conn:
+                        conn.execute(
+                            "UPDATE satellite_positions SET highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (new_peak, pid),
+                        )
+                        conn.commit()
+                pair_atr_pct = 1.5
+                try:
+                    with self.db.get_connection() as conn:
+                        krow = conn.execute("SELECT range_24h_pct FROM indodax_coin_knowledge WHERE pair = ?", (pair.lower(),)).fetchone()
+                        if krow and krow[0] is not None:
+                            pair_atr_pct = max(0.5, min(4.0, float(krow[0]) / 4.0))
+                except Exception:
+                    pass
+                trail_stop = compute_mfe_trailing_stop(float(pos["entry_price"]), new_peak, atr_pct=pair_atr_pct)
+                if trail_stop is not None:
+                    with self.db.get_connection() as conn:
+                        conn.execute("UPDATE satellite_positions SET mfe_stop_price = ? WHERE id = ?", (trail_stop, pid))
+                        conn.commit()
+                    if 0 < last_p <= trail_stop:
+                        mfe_exit_ok = True
+                        mfe_exit_p = IndodaxClient.snap_price(min(trail_stop, last_p), prec, round_down=True)
+                        mfe_fee_rate = f_s
+                        if not is_paper:
+                            mfe_exit_ok = False
+                            try:
+                                if tp_oid:
+                                    st = await self.client.get_order_status(pair, str(tp_oid))
+                                    if str(st.get("status") or "").upper() in ("FILLED", "CLOSED"):
+                                        continue
+                                    await self.client.cancel_order(pair, str(tp_oid))
+                                res_mfe = await self.client.place_sell_order(pair, mfe_exit_p, float(pos["qty"]), order_type="MARKET")
+                                if res_mfe and (res_mfe.get("orderId") or res_mfe.get("order_id")):
+                                    mfe_exit_ok = True
+                                    mfe_fee_rate = IDR_SELL_FEES.taker_pct / 100.0
+                            except Exception as exc:
+                                logger.warning(f"Live MFE trailing exit failed for {pair} (pid={pid}): {exc}")
+                        if mfe_exit_ok:
+                            closed_positions += 1
+                            if not is_shadow:
+                                trade_happened = True
+                            qty = float(pos["qty"])
+                            total_cost = float(pos["total_cost_idr"])
+                            gross = round(qty * mfe_exit_p, 2)
+                            sell_fee = round(gross * mfe_fee_rate, 2)
+                            net_proceeds = round(gross - sell_fee, 2)
+                            net_profit = round(net_proceeds - total_cost, 2)
+                            net_roi_pct = round((net_profit / total_cost) * 100.0, 2) if total_cost > 0 else 0.0
+                            core_split = 0.0
+                            sat_split = 0.0
+                            if not is_shadow:
+                                sname = str(pos.get("strategy_name") or "")
+                                with self.db.get_connection() as conn:
+                                    sb = conn.execute("SELECT live_trades, live_wins, live_net_profit_idr FROM strategy_sandbox WHERE strategy_id = ?", (sname,)).fetchone()
+                                    if sb:
+                                        conn.execute(
+                                            "UPDATE strategy_sandbox SET live_trades = ?, live_wins = ?, live_net_profit_idr = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                                            (int(sb["live_trades"] or 0) + 1, int(sb["live_wins"] or 0) + (1 if net_profit > 0 else 0), round(float(sb["live_net_profit_idr"] or 0.0) + net_profit, 2), sname),
+                                        )
+                                        conn.commit()
+                                if self.portfolio is not None:
+                                    self.portfolio.record_trade(pair=pair.lower(), side="SELL", price=mfe_exit_p, amount=qty, fee=sell_fee, fee_asset="IDR", is_paper=is_paper, order_type="MARKET" if not is_paper else "LIMIT")
+                                if net_profit > 0:
+                                    split_ratio = float(getattr(settings, "SATELLITE_CORE_PROFIT_SPLIT", 0.50))
+                                    core_split = round(net_profit * split_ratio, 2)
+                                    sat_split = round(net_profit - core_split, 2)
+                                    self.add_dry_powder(total_cost + sat_split)
+                                    self._set_core_reinvest_pending_idr(self.get_core_reinvest_pending_idr() + core_split)
+                                else:
+                                    self.add_dry_powder(net_proceeds)
+                                prev_realized = self._get_float_state("sat_total_realized_profit_idr", 0.0)
+                                self._set_float_state("sat_total_realized_profit_idr", prev_realized + net_profit)
+                                if self.market_kb:
+                                    self.market_kb.record_trade_outcome(pair, net_profit, net_roi_pct)
+                            else:
+                                sname = str(pos.get("strategy_name") or "")
+                                with self.db.get_connection() as conn:
+                                    sb = conn.execute("SELECT shadow_trades, shadow_wins, shadow_net_profit_idr FROM strategy_sandbox WHERE strategy_id = ?", (sname,)).fetchone()
+                                    if sb:
+                                        st_n = int(sb["shadow_trades"] or 0) + 1
+                                        sw_n = int(sb["shadow_wins"] or 0) + (1 if net_profit > 0 else 0)
+                                        sp_n = round(float(sb["shadow_net_profit_idr"] or 0.0) + net_profit, 2)
+                                        sroi = round((sp_n / max(1.0, total_cost * st_n)) * 100.0, 2)
+                                        conn.execute("UPDATE strategy_sandbox SET shadow_trades = ?, shadow_wins = ?, shadow_net_profit_idr = ?, shadow_net_roi_pct = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?", (st_n, sw_n, sp_n, sroi, sname))
+                                        conn.commit()
+                                if self.strategy_router:
+                                    self.strategy_router.evaluate_shadow_graduation(sname)
+                            with self.db.get_connection() as conn:
+                                conn.execute(
+                                    "UPDATE satellite_positions SET status = 'CLOSED_MFE', exit_price = ?, sell_fee_idr = ?, net_proceeds_idr = ?, net_profit_idr = ?, core_split_idr = ?, sat_split_idr = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                    (mfe_exit_p, sell_fee, net_proceeds, net_profit, core_split, sat_split, now_iso, pid),
+                                )
+                                conn.commit()
+                            continue
+
                 # Day-14 Fee-Positive Breakeven Ratchet
                 if int(pos.get("be_ratcheted") or 0) == 0 and pos.get("filled_at"):
                     try:
@@ -438,25 +565,35 @@ class SatelliteSwingManager:
                     if (now_dt - f_dt).total_seconds() >= be_days * 86400:
                         be_price = float(pos["be_price"])
                         new_tp = be_price
+                        ratchet_ok = True
                         if not is_paper and tp_oid:
                             try:
                                 await self.client.cancel_order(pair, str(tp_oid))
-                            except Exception:
-                                pass
-                            if best_bid >= be_price:
-                                new_tp = max(be_price, IndodaxClient.snap_price(best_bid + prec, prec, round_down=False))
-                            try:
-                                res = await self.client.place_sell_order(pair, new_tp, float(pos["qty"]), order_type="LIMIT")
-                                tp_oid = str(res.get("orderId") or res.get("order_id") or "") or tp_oid
-                            except Exception:
-                                pass
+                                tp_oid = None
+                            except Exception as exc:
+                                logger.warning(f"BE ratchet cancel failed for {pair} ({tp_oid}): {exc}")
+                                ratchet_ok = False
+                            if ratchet_ok:
+                                if best_bid >= be_price:
+                                    new_tp = max(be_price, IndodaxClient.snap_price(best_bid + prec, prec, round_down=False))
+                                try:
+                                    res = await self.client.place_sell_order(pair, new_tp, float(pos["qty"]), order_type="LIMIT")
+                                    new_oid = str(res.get("orderId") or res.get("order_id") or "")
+                                    if new_oid:
+                                        tp_oid = new_oid
+                                    else:
+                                        ratchet_ok = False
+                                except Exception as exc:
+                                    logger.warning(f"BE ratchet place_sell failed for {pair}: {exc}")
+                                    ratchet_ok = False
                         with self.db.get_connection() as conn:
                             conn.execute(
-                                "UPDATE satellite_positions SET tp_price = ?, tp_order_id = ?, be_ratcheted = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                                (new_tp, tp_oid, pid),
+                                "UPDATE satellite_positions SET tp_price = ?, tp_order_id = ?, be_ratcheted = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                (new_tp, tp_oid, 1 if ratchet_ok else 0, pid),
                             )
                             conn.commit()
-                        be_ratchets += 1
+                        if ratchet_ok:
+                            be_ratchets += 1
 
         return {
             "reconciled_fills": reconciled_fills,
@@ -477,10 +614,10 @@ class SatelliteSwingManager:
         min_topup = float(getattr(settings, "MIN_TOPUP_IDR", 25000.0))
         if pending < min_topup or core_deploy_callback is None:
             return 0.0
-        if self.paper_mode and self.portfolio is not None:
-            self.portfolio.deposit_cash(pending, record_event=False)
         res = await core_deploy_callback(pending)
         if isinstance(res, dict) and res.get("success"):
+            if self.paper_mode and self.portfolio is not None:
+                self.portfolio.deposit_cash(pending, record_event=False)
             self._set_core_reinvest_pending_idr(0.0)
             prev_swept = self._get_float_state("sat_total_core_swept_idr", 0.0)
             self._set_float_state("sat_total_core_swept_idr", prev_swept + pending)
@@ -498,6 +635,7 @@ class SatelliteSwingManager:
         btc_24h_pct: float = 0.0,
         breadth_up_pct: float = 50.0,
         news_sentiment: str = "NEUTRAL",
+        skip_reconcile: bool = False,
     ) -> Dict[str, Any]:
         if not self.is_enabled():
             return {"status": "DISABLED"}
@@ -505,7 +643,11 @@ class SatelliteSwingManager:
         summaries = await self.client.get_summaries()
         pair_rules = await self.client.get_pair_rules()
 
-        rec = await self.reconcile_positions(summaries=summaries, pair_rules=pair_rules)
+        rec = (
+            {"reconciled_fills": 0, "closed_positions": 0, "expired_buys": 0, "be_ratchets": 0, "trade_happened": False}
+            if skip_reconcile
+            else await self.reconcile_positions(summaries=summaries, pair_rules=pair_rules)
+        )
         swept = await self.sweep_core_profits(core_deploy_callback)
 
         if self.strategy_router:
@@ -540,24 +682,101 @@ class SatelliteSwingManager:
                 cand = self.score_candidates(summaries, pair_rules, fng_score, open_pairs=open_pairs)
 
             if cand:
+                gate_data = self.strategy_router._read_gate_safe() if self.strategy_router else read_zura_gate()
+                shield_mode = str(gate_data.get("drawdown_shield_mode") or "NORMAL_STABLE")
+                gate_mult = float(gate_data.get("risk_size_multiplier") if gate_data.get("risk_size_multiplier") is not None else 1.0)
+                if shield_mode == "CRITICAL_DEFENSE" or gate_mult <= 0.0:
+                    cand = None
+
+            if cand and not self.paper_mode:
+                prec = float(cand.get("price_precision") or 1.0)
+                try:
+                    walls = await asyncio.to_thread(fetch_orderbook_walls, cand["pair"], 20, prec)
+                    if walls.get("sell_wall_blocking"):
+                        logger.info(f"Skipping {cand['pair']} due to sell wall blocking")
+                        cand = None
+                    elif float(walls.get("bid_wall_price") or 0.0) > 0 and float(walls.get("suggested_bid_price") or 0.0) > 0:
+                        snapped = IndodaxClient.snap_price(float(walls["suggested_bid_price"]), prec, round_down=True)
+                        t_info = (summaries or {}).get(cand["pair"].lower()) or (summaries or {}).get(cand["pair"].lower().replace("_", "")) or {}
+                        best_ask = float(t_info.get("sell") or 0.0)
+                        maker_ok = (best_ask <= 0.0) or (snapped < best_ask)
+                        if 0 < snapped <= cand["limit_price"] * 1.005 and maker_ok:
+                            cand["limit_price"] = snapped
+                            cand["tp_price"] = IndodaxClient.snap_price(snapped * (1.0 + float(cand.get("tp_pct") or 0.045)), prec, round_down=False)
+                            cand["be_price"] = IndodaxClient.snap_price(snapped * (1.0 + float(cand.get("be_pct") or 0.007)), prec, round_down=False)
+                except Exception as exc:
+                    logger.debug(f"Orderbook wall check skipped for {cand.get('pair')}: {exc}")
+
+            pair_atr_scale = 1.0
+            if cand and not self.paper_mode:
+                try:
+                    btc_1h = await asyncio.to_thread(fetch_indodax_ohlcv, "btc_idr", "60", 7)
+                    cand_1h = btc_1h if cand["pair"].lower() == "btc_idr" else await asyncio.to_thread(fetch_indodax_ohlcv, cand["pair"], "60", 7)
+                    if len(cand_1h) >= 20:
+                        cand_ind = compute_indicators(cand_1h)
+                        pair_atr_scale = compute_atr_position_scale(float(cand_ind.get("atr_pct") or 1.2))
+                    if cand["pair"].lower() != "btc_idr" and len(btc_1h) >= 24 and len(cand_1h) >= 24:
+                        btc_4h_ind = compute_indicators(resample_ohlcv(btc_1h, 14400))
+                        btc_closes = [c["close"] for c in btc_1h]
+                        cand_closes = [c["close"] for c in cand_1h]
+                        alt_corr = compute_pairwise_correlation(cand_closes, btc_closes, window=24)
+                        corr_res = evaluate_correlation_guard(
+                            str(btc_4h_ind.get("trend") or "CHOP"),
+                            float(btc_4h_ind.get("rsi14") if btc_4h_ind.get("rsi14") is not None else 50.0),
+                            alt_corr,
+                            cand["pair"],
+                        )
+                        if not corr_res.get("allowed", True):
+                            logger.info(f"Correlation guard blocked {cand['pair']}: {corr_res.get('reason')}")
+                            cand = None
+                        elif open_pairs and cand["pair"] not in open_pairs:
+                            for op in open_pairs:
+                                op_1h = await asyncio.to_thread(fetch_indodax_ohlcv, op, "60", 7)
+                                if len(op_1h) >= 24:
+                                    op_corr = compute_pairwise_correlation(cand_closes, [c["close"] for c in op_1h], window=24)
+                                    if op_corr >= 0.85:
+                                        logger.info(f"Simultaneous alt correlation guard blocked {cand['pair']} vs {op} (corr={op_corr:.2f})")
+                                        cand = None
+                                        break
+                except Exception as exc:
+                    logger.debug(f"ATR/correlation guard fallback for {cand.get('pair') if cand else 'none'}: {exc}")
+
+            if cand:
+                effective_mult = min(gate_mult, pair_atr_scale)
+                base_budget = slot_budget
+                if cand.get("is_sandbox") and float(cand.get("max_capital_pct") or 0.0) > 0:
+                    base_budget = min(slot_budget, total_equity_idr * float(cand["max_capital_pct"]))
+                scaled_budget = round(base_budget * effective_mult, 2)
+                f_b = IDR_BUY_FEES.maker_pct / 100.0
+                exchange_min_idr = max(10_000.0, float(cand.get("trade_min_base_currency") or 10_000.0))
+                min_required_budget = round(exchange_min_idr * (1.0 + f_b), 2)
+                if scaled_budget < min_required_budget:
+                    if shield_mode == "NORMAL_STABLE" and gate_mult >= 0.75 and self.get_dry_powder_idr() >= min_required_budget:
+                        scaled_budget = min_required_budget
+                    else:
+                        cand = None
+
+            if cand:
                 zura = consult_zura_for_trade(
                     pair=cand["pair"],
                     action="BUY",
-                    amount_idr=slot_budget,
+                    amount_idr=scaled_budget,
                     price_idr=cand["limit_price"],
                     fear_greed_score=fng_score,
                 )
                 if zura.get("is_approved", False):
                     f_b = IDR_BUY_FEES.maker_pct / 100.0
-                    notional = round(slot_budget / (1.0 + f_b), 2)
+                    notional = round(scaled_budget / (1.0 + f_b), 2)
                     qty = IndodaxClient.snap_qty(notional / cand["limit_price"], cand.get("quantity_increment", 1e-8))
-                    if qty > 0:
-                        actual_notional = round(qty * cand["limit_price"], 2)
+                    actual_notional = round(qty * cand["limit_price"], 2)
+                    min_qty = float(cand.get("trade_min_traded_currency") or 0.0)
+                    if qty > 0 and actual_notional >= exchange_min_idr and qty >= min_qty:
                         buy_fee = round(actual_notional * f_b, 2)
                         total_cost = round(actual_notional + buy_fee, 2)
                         buy_oid = f"PAPER-SAT-{int(datetime.now(timezone.utc).timestamp())}"
                         placed_ok = True
                         if not self.paper_mode:
+                            placed_ok = False
                             try:
                                 res = await self.client.place_buy_order(
                                     pair=cand["pair"],
@@ -565,8 +784,12 @@ class SatelliteSwingManager:
                                     amount_asset=qty,
                                     order_type="LIMIT",
                                 )
-                                buy_oid = str(res.get("orderId") or res.get("order_id") or buy_oid)
-                            except Exception:
+                                live_oid = str(res.get("orderId") or res.get("order_id") or "")
+                                if live_oid:
+                                    buy_oid = live_oid
+                                    placed_ok = True
+                            except Exception as exc:
+                                logger.warning(f"Live place_buy_order failed for {cand['pair']}: {exc}")
                                 placed_ok = False
                         if placed_ok:
                             self.add_dry_powder(-total_cost)
@@ -642,11 +865,14 @@ class SatelliteSwingManager:
         f_b = IDR_BUY_FEES.maker_pct / 100.0
 
         # Always run parallel shadow trials across all 4 built-in tactical strategies + sandbox trials
-        trial_specs: List[tuple] = [
-            (str(tr["strategy_id"]), json.loads(tr["spec_json"]))
-            for tr in trials
-            if tr["spec_json"]
-        ]
+        trial_specs: List[tuple] = []
+        for tr in trials:
+            if not tr["spec_json"]:
+                continue
+            try:
+                trial_specs.append((str(tr["strategy_id"]), json.loads(tr["spec_json"])))
+            except Exception as exc:
+                logger.warning(f"Skipping malformed spec_json for {tr['strategy_id']}: {exc}")
         for builtin_id in ("DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK", "RANGE_GRID_HARVESTER", "CAPITULATION_SNIPER"):
             if all(sid != builtin_id for sid, _ in trial_specs):
                 trial_specs.append((builtin_id, None))

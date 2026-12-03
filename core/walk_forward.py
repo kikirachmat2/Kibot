@@ -67,9 +67,21 @@ def walk_forward_optimize(
             best_spec = spec
             best_is_res = is_res
 
-    assert best_oos is not None
+    if best_oos is None:
+        return {
+            "strategy_id": base_strategy_id,
+            "oos_passed": False,
+            "status": "INSUFFICIENT_DATA",
+            "is_roi_pct": 0.0,
+            "oos_roi_pct": 0.0,
+            "oos_max_dd_pct": 0.0,
+            "oos_win_rate_pct": 0.0,
+            "best_spec": best_spec,
+        }
     oos_passed = (
-        best_oos["net_roi_pct"] >= 0.0
+        best_oos["trades_count"] >= 1
+        and best_is_res["trades_count"] >= 1
+        and best_oos["net_roi_pct"] >= 0.0
         and best_oos["max_drawdown_pct"] <= 5.0
         and best_oos["open_unrealized_pct"] >= -4.0
     )
@@ -101,7 +113,8 @@ def validate_custom_proposal_wfo(
     is_res = backtest_strategy(candles[:split_idx], spec)
     oos_res = backtest_strategy(candles[max(0, split_idx - 50) :], spec)
     oos_passed = (
-        oos_res["net_roi_pct"] >= 0.0
+        oos_res["trades_count"] >= 1
+        and oos_res["net_roi_pct"] >= 0.0
         and oos_res["max_drawdown_pct"] <= 5.0
         and oos_res["open_unrealized_pct"] >= -4.0
     )

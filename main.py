@@ -66,8 +66,8 @@ class KiBotV3Orchestrator:
             self.market_kb = MarketKnowledgeBase(self.db)
             self.strategy_router = StrategyRouter(self.db, self.market_kb, self.settings)
             self.kpi_tracker = KPITracker(self.db, self.portfolio, self.market_kb, self.strategy_router)
-        except Exception:
-            pass
+        except Exception as init_err:
+            print(f"⚠️ Optional quant/satellite init warning: {init_err}", flush=True)
         self.satellite = SatelliteSwingManager(
             self.db,
             self.portfolio,
@@ -174,6 +174,22 @@ class KiBotV3Orchestrator:
           verifies success, records trades using actual execution fill price/quantity,
           or raises RuntimeError and alerts on order failure without recording phantom trades.
         """
+        # ── 0. ZURA GATEKEEPER / CIRCUIT BREAKER CHECK ──
+        if not self.paper_mode and isinstance(self.indodax_client, IndodaxClient):
+            try:
+                from intelligence.zura_gatekeeper import read_zura_gate
+                gdata = read_zura_gate()
+                if gdata and (
+                    gdata.get("macro_circuit_breaker") is True
+                    or float(gdata.get("trading_paused_until", 0.0) or 0.0) > time.time()
+                    or str(gdata.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE"
+                ):
+                    msg = "Topup deployment diblokir oleh Zura Circuit Breaker / CRITICAL_DEFENSE."
+                    print(f"⛔ {msg}", flush=True)
+                    return {"success": False, "reason": "ZURA_CIRCUIT_BREAKER_HALT", "error": msg}
+            except Exception as gate_err:
+                print(f"⚠️ Gate check warning in topup deployment: {gate_err}", flush=True)
+
         # ── 1. GUARDRAIL CHECK: Single Trade Limit (Task 1) ──
         if amount_idr > self.settings.MAX_SINGLE_TRADE_IDR:
             alert_msg = (
@@ -426,8 +442,18 @@ class KiBotV3Orchestrator:
                     errors.append(f"Harga pasar {asset} tidak valid ({est_price}). Eksekusi dibatalkan demi keamanan.")
                     continue
 
-                limit_price = round(est_price * (1.0 - discount_pct), 0)
                 pair_name = f"{asset.lower()}_idr"
+                prec = 1.0
+                if not self.paper_mode:
+                    try:
+                        rules = await self.indodax_client.get_pair_rules()
+                        r = rules.get(pair_name.replace("_", "")) or rules.get(pair_name) or {}
+                        prec = float(r.get("price_precision") or (1000.0 if asset in ("BTC", "ETH") else 1.0))
+                    except Exception:
+                        prec = 1000.0 if asset in ("BTC", "ETH") else 1.0
+                else:
+                    prec = 1000.0 if asset in ("BTC", "ETH") else 1.0
+                limit_price = IndodaxClient.snap_price(est_price * (1.0 - discount_pct), prec, round_down=True)
                 est_crypto_amount = round(target_idr / limit_price, 8)
                 fee_idr = round(target_idr * maker_fee_pct, 2)
                 alpha_saved_idr = round(target_idr * ((IDR_BUY_FEES.taker_pct - IDR_BUY_FEES.maker_pct) / 100.0), 2)
@@ -589,18 +615,19 @@ class KiBotV3Orchestrator:
                         except Exception as ce:
                             print(f"⚠️ Cancel order warning for {order['order_id']}: {ce}", flush=True)
 
+                        fallback_qty = round(float(order["amount_idr"]) / mkt_price, 8) if mkt_price > 0 else float(order["amount"])
                         try:
                             await self.indodax_client.place_buy_order(
                                 pair=pair,
                                 price=mkt_price,
-                                amount_asset=order["amount"],
+                                amount_asset=fallback_qty,
                                 order_type="MARKET"
                             )
                             self.portfolio.record_trade(
                                 pair=pair,
                                 side="BUY",
                                 price=mkt_price,
-                                amount=order["amount"],
+                                amount=fallback_qty,
                                 fee=round(order["amount_idr"] * (IDR_BUY_FEES.taker_pct / 100.0), 2),
                                 fee_asset="IDR",
                                 is_paper=False
@@ -963,7 +990,12 @@ class KiBotV3Orchestrator:
         elif cmd == "/sat_fund":
             if not args:
                 return "❌ Format: /sat_fund <jumlah_idr>"
-            amt = float(args[0].replace(",", ""))
+            try:
+                amt = float(args[0].replace(",", ""))
+            except ValueError:
+                return "❌ Format angka tidak valid. Contoh: /sat_fund 100000"
+            if amt <= 0:
+                return "❌ Jumlah dry powder harus > 0."
             new_dry = self.satellite.add_dry_powder(amt)
             return f"🛰️ Dry powder Satellite ditambah Rp {amt:,.0f}. Total: Rp {new_dry:,.0f}"
 
@@ -1466,7 +1498,8 @@ class KiBotV3Orchestrator:
                             await self.reporter.send_message("\n".join(lines))
 
                 if hasattr(self, "satellite") and getattr(self.settings, "SATELLITE_ENABLED", True):
-                    prices_sat = self.get_current_prices(["BTC", "ETH", "USDT"])
+                    held_assets = list({a.upper() for a in self.portfolio.get_holdings().keys() if a.upper() != "IDR"} | {"BTC", "ETH", "USDT"})
+                    prices_sat = self.get_current_prices(held_assets)
                     total_eq_sat = self.portfolio.get_nav(prices_sat)
                     fg_sat = self.fetch_fear_and_greed_score()
                     uni_sat = self.market_kb.get_universe_stats() if getattr(self, "market_kb", None) else {}
@@ -1477,8 +1510,8 @@ class KiBotV3Orchestrator:
                         gdata = read_zura_gate() or {}
                         gate_intel = gdata.get("indodax_intel") or {}
                         news_sent = str((gate_intel.get("trader_calls_sentiment") or {}).get("sentiment") or "NEUTRAL").upper()
-                    except Exception:
-                        pass
+                    except Exception as gerr:
+                        print(f"⚠️ read_zura_gate warning: {gerr}", flush=True)
                     await self.satellite.run_cycle(
                         total_equity_idr=total_eq_sat,
                         fng_score=fg_sat,
@@ -1486,6 +1519,7 @@ class KiBotV3Orchestrator:
                         btc_24h_pct=float(uni_sat.get("btc_24h_pct") or 0.0),
                         breadth_up_pct=float(uni_sat.get("breadth_up_pct") or 50.0),
                         news_sentiment=news_sent,
+                        skip_reconcile=True,
                     )
                     if not self.paper_mode:
                         current_bal = await self.indodax_client.get_balance()
@@ -1502,8 +1536,8 @@ class KiBotV3Orchestrator:
                             try:
                                 from intelligence.zura_gatekeeper import read_zura_gate
                                 gate_intel_scan = (read_zura_gate() or {}).get("indodax_intel") or {}
-                            except Exception:
-                                pass
+                            except Exception as gerr2:
+                                print(f"⚠️ Scanner gate read warning: {gerr2}", flush=True)
                             await self.market_kb.refresh_full_universe(self.indodax_client, gate_intel=gate_intel_scan)
                             self._last_scanner_ts = time.time()
                         except Exception as scan_err:
@@ -1587,8 +1621,8 @@ class KiBotV3Orchestrator:
             )
             if res.returncode == 0:
                 commit_hash = res.stdout.strip()
-        except Exception:
-            pass
+        except Exception as init_err:
+            print(f"⚠️ Optional quant/satellite init warning: {init_err}", flush=True)
 
         # 2. Check Disk Space (Task 7)
         import shutil

@@ -5,6 +5,7 @@ Module: core.strategy_router
 
 import json
 import os
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -87,7 +88,7 @@ class StrategyRouter:
                 """
                 SELECT strategy_name, status, net_profit_idr, total_cost_idr, be_ratcheted
                 FROM satellite_positions
-                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE')
+                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE', 'CLOSED_MFE')
                 """
             ).fetchall()
 
@@ -126,6 +127,9 @@ class StrategyRouter:
             ).fetchall()
             for sr in sb_rows:
                 sid = sr["strategy_id"]
+                if sid in scores and scores[sid].get("trades", 0) > 0:
+                    scores[sid]["status"] = "LIVE_ELIGIBLE"
+                    continue
                 lt = int(sr["live_trades"] or 0)
                 lw = int(sr["live_wins"] or 0)
                 wr = round((lw / lt) * 100.0, 2) if lt > 0 else None
@@ -205,6 +209,7 @@ class StrategyRouter:
         open_pairs: set,
         open_rung1_prices: Dict[str, float],
         spec_override: Optional[Dict[str, Any]] = None,
+        gate_data: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         pair = str(coin.get("pair") or "").upper()
         last_p = float(coin.get("last_price_idr") or 0.0)
@@ -220,15 +225,17 @@ class StrategyRouter:
         tier = str(coin.get("liquidity_tier") or "BLOCKED_ILLIQUID")
         prec = float(coin.get("price_precision") or 1.0)
 
-        if last_p <= 0 or pair in open_pairs or int(coin.get("is_maintenance") or 0) == 1 or int(coin.get("is_stablecoin") or 0) == 1:
+        allow_grid_rung2 = (strategy_name == "RANGE_GRID_HARVESTER" and pair in open_rung1_prices)
+        if last_p <= 0 or (pair in open_pairs and not allow_grid_rung2) or int(coin.get("is_maintenance") or 0) == 1 or int(coin.get("is_stablecoin") or 0) == 1:
             return None
         if int(coin.get("consecutive_losses") or 0) >= 3:
             return None
 
-        gate_data = self._read_gate_safe()
+        if gate_data is None:
+            gate_data = self._read_gate_safe()
         if str(gate_data.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE":
             return None
-        sym = pair.replace("_idr", "").upper()
+        sym = str(coin.get("base_asset") or pair.split("_")[0]).upper()
         if sym != "BTC" and gate_data.get("allow_altcoins") is False:
             return None
         blacklist = {str(x).upper() for x in (gate_data.get("coin_blacklist") or [])}
@@ -296,7 +303,9 @@ class StrategyRouter:
         tp_price = IndodaxClient.snap_price(limit_price * (1.0 + tp_pct), prec, round_down=False)
         be_price = IndodaxClient.snap_price(limit_price * (1.0 + be_pct), prec, round_down=False)
         hist_wr = float(coin.get("historical_win_rate") or 0.5)
-        rank_score = (vol_idr / 1e9) * 0.4 + pullback * 2.0 + hist_wr * 20.0 - spread * 10.0
+        watchlist_boost = {str(x).upper() for x in (gate_data.get("coin_watchlist_boost") or [])}
+        boost_bonus = 15.0 if sym in watchlist_boost else 0.0
+        rank_score = (vol_idr / 1e9) * 0.4 + pullback * 2.0 + hist_wr * 20.0 - spread * 10.0 + boost_bonus
         return {
             "pair": pair,
             "asset": str(coin.get("base_asset") or pair.split("_")[0]),
@@ -311,6 +320,9 @@ class StrategyRouter:
             "price_precision": prec,
             "quantity_increment": float(coin.get("quantity_increment") or 1e-8),
             "trade_min_base_currency": float(coin.get("trade_min_base_currency") or 10000.0),
+            "trade_min_traded_currency": float(coin.get("trade_min_traded_currency") or 0.0),
+            "max_capital_pct": float((spec_override or {}).get("max_capital_pct") or 0.15),
+            "is_sandbox": spec_override is not None,
             "rpos": rpos,
             "score": round(rank_score, 3),
         }
@@ -342,6 +354,7 @@ class StrategyRouter:
                 except Exception:
                     pass
 
+        gate_data = self._read_gate_safe()
         for sname in rotation_info["satellite_rotation"]:
             cands = []
             spec_ov = sb_map.get(sname)
@@ -354,6 +367,7 @@ class StrategyRouter:
                     open_pairs=open_p,
                     open_rung1_prices=rung1,
                     spec_override=spec_ov,
+                    gate_data=gate_data,
                 )
                 if scored:
                     scored["regime"] = rotation_info["regime"]
@@ -419,7 +433,11 @@ class StrategyRouter:
                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(strategy_id) DO UPDATE SET
                     spec_json = excluded.spec_json,
-                    status = CASE WHEN strategy_sandbox.status = 'LIVE_ELIGIBLE' THEN 'LIVE_ELIGIBLE' ELSE excluded.status END,
+                    status = CASE
+                        WHEN strategy_sandbox.status IN ('LIVE_ELIGIBLE', 'AWAITING_ZURA_APPROVAL')
+                        THEN strategy_sandbox.status
+                        ELSE excluded.status
+                    END,
                     rejection_reason = excluded.rejection_reason,
                     updated_at = CURRENT_TIMESTAMP
                 """,
@@ -436,33 +454,29 @@ class StrategyRouter:
         ):
             if gp and os.path.exists(gp):
                 try:
-                    return json.loads(open(gp, "r", encoding="utf-8").read())
+                    return json.loads(Path(gp).read_text(encoding="utf-8"))
                 except Exception:
                     return {}
         return {}
 
     def sync_proposals_from_gate(self) -> int:
-        gate_candidates = [
-            os.getenv("KIBOT_GATE_PATH"),
-            "/home/ubuntu/zura-core/gates/kibot_gate.json",
-            os.path.expanduser("~/Documents/Web Develop/Personal AI/gates/kibot_gate.json"),
-        ]
         count = 0
-        for gp in gate_candidates:
-            if gp and os.path.exists(gp):
-                try:
-                    data = json.loads(open(gp, "r", encoding="utf-8").read())
-                    for prop in data.get("proposed_strategies") or []:
-                        if isinstance(prop, dict):
-                            self.validate_and_register_proposal(prop)
-                            count += 1
-                    break
-                except Exception:
-                    pass
+        data = self._read_gate_safe()
+        for prop in data.get("proposed_strategies") or []:
+            if isinstance(prop, dict):
+                self.validate_and_register_proposal(prop)
+                count += 1
+        with self.db.get_connection() as conn:
+            awaiting = conn.execute(
+                "SELECT strategy_id FROM strategy_sandbox WHERE status = 'AWAITING_ZURA_APPROVAL'"
+            ).fetchall()
+        for row in awaiting:
+            self.evaluate_shadow_graduation(str(row["strategy_id"]))
         return count
 
     def evaluate_shadow_graduation(self, strategy_id: str) -> str:
         min_trades = int(self.settings.SANDBOX_SHADOW_MIN_TRADES)
+        approved = {str(x).strip() for x in (self._read_gate_safe().get("approved_live_strategies") or [])}
         with self.db.get_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM strategy_sandbox WHERE strategy_id = ?",
@@ -471,6 +485,15 @@ class StrategyRouter:
             if not row:
                 return "NOT_FOUND"
             st = str(row["status"])
+            if st == "AWAITING_ZURA_APPROVAL":
+                if strategy_id in approved:
+                    conn.execute(
+                        "UPDATE strategy_sandbox SET status = 'LIVE_ELIGIBLE', promoted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                        (strategy_id,),
+                    )
+                    conn.commit()
+                    return "LIVE_ELIGIBLE"
+                return "AWAITING_ZURA_APPROVAL"
             if st != "SHADOW_TRIAL":
                 return st
             trades = int(row["shadow_trades"] or 0)
@@ -480,11 +503,18 @@ class StrategyRouter:
                 return "SHADOW_TRIAL"
             wr = wins / trades if trades > 0 else 0.0
             if net_roi > 0.0 and wr >= 0.50:
-                new_status = "LIVE_ELIGIBLE"
-                conn.execute(
-                    "UPDATE strategy_sandbox SET status = ?, promoted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
-                    (new_status, strategy_id),
-                )
+                if strategy_id in approved:
+                    new_status = "LIVE_ELIGIBLE"
+                    conn.execute(
+                        "UPDATE strategy_sandbox SET status = ?, promoted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                        (new_status, strategy_id),
+                    )
+                else:
+                    new_status = "AWAITING_ZURA_APPROVAL"
+                    conn.execute(
+                        "UPDATE strategy_sandbox SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                        (new_status, strategy_id),
+                    )
             else:
                 new_status = "SHADOW_FAILED"
                 conn.execute(
