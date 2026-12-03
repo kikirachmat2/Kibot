@@ -82,7 +82,7 @@ class KPITracker:
                     break
             free_idr = 0.0
             try:
-                free_idr_row = conn.execute("SELECT total_amount FROM positions WHERE asset = 'IDR'").fetchone()
+                free_idr_row = conn.execute("SELECT amount FROM positions WHERE asset = 'IDR'").fetchone()
                 free_idr = float(free_idr_row[0] if free_idr_row else 0.0)
             except Exception:
                 free_idr = 0.0

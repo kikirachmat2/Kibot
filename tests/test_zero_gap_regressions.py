@@ -40,10 +40,22 @@ def test_read_zura_gate_and_allocator_cro_overrides(tmp_path, monkeypatch):
     )
     assert get_target_weights() == (0.85, 0.15)
 
-    monkeypatch.setenv("KIBOT_GATE_PATH", str(tmp_path / "missing_gate.json"))
+    empty_gate = tmp_path / "empty_gate.json"
+    empty_gate.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("KIBOT_GATE_PATH", str(empty_gate))
     monkeypatch.delenv("TARGET_BTC_PCT", raising=False)
     monkeypatch.setenv("TARGET_ETH_PCT", "30")
     assert get_target_weights() == (0.70, 0.30)
+
+
+def test_kpi_tracker_reads_real_free_idr_from_positions_amount(tmp_path):
+    from core.kpi_tracker import KPITracker
+    db = Database(str(tmp_path / "kpi_free.db"))
+    portfolio = PortfolioTracker(db)
+    portfolio.deposit_cash(12345.0)
+    kpi = KPITracker(db, portfolio, MarketKnowledgeBase(db), StrategyRouter(db, MarketKnowledgeBase(db)))
+    snap = kpi.compute_and_save()
+    assert snap["free_idr"] == 12345.0
 
 
 def test_strategy_router_allow_altcoins_blacklist_and_boost(tmp_path, monkeypatch):
