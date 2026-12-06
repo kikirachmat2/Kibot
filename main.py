@@ -174,21 +174,19 @@ class KiBotV3Orchestrator:
           verifies success, records trades using actual execution fill price/quantity,
           or raises RuntimeError and alerts on order failure without recording phantom trades.
         """
-        # ── 0. ZURA GATEKEEPER / CIRCUIT BREAKER CHECK ──
+        # ── 0. ZURA GATEKEEPER / CIRCUIT BREAKER CHECK (FAIL-CLOSED) ──
         if not self.paper_mode and isinstance(self.indodax_client, IndodaxClient):
             try:
-                from intelligence.zura_gatekeeper import read_zura_gate
-                gdata = read_zura_gate()
-                if gdata and (
-                    gdata.get("macro_circuit_breaker") is True
-                    or float(gdata.get("trading_paused_until", 0.0) or 0.0) > time.time()
-                    or str(gdata.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE"
-                ):
-                    msg = "Topup deployment diblokir oleh Zura Circuit Breaker / CRITICAL_DEFENSE."
+                from intelligence.zura_gatekeeper import check_kibot_gate
+                gate_res = check_kibot_gate()
+                if not gate_res.get("allowed"):
+                    msg = f"Topup deployment diblokir oleh Zura Gatekeeper ({gate_res.get('reason_code')}): {gate_res.get('reason')}"
                     print(f"⛔ {msg}", flush=True)
-                    return {"success": False, "reason": "ZURA_CIRCUIT_BREAKER_HALT", "error": msg}
+                    return {"success": False, "reason": gate_res.get("reason_code", "ZURA_GATE_BLOCKED"), "error": msg}
             except Exception as gate_err:
-                print(f"⚠️ Gate check warning in topup deployment: {gate_err}", flush=True)
+                msg = f"Topup deployment diblokir (fail-closed gate error): {gate_err}"
+                print(f"⛔ {msg}", flush=True)
+                return {"success": False, "reason": "ZURA_GATE_ERROR", "error": msg}
 
         # ── 1. GUARDRAIL CHECK: Single Trade Limit (Task 1) ──
         if amount_idr > self.settings.MAX_SINGLE_TRADE_IDR:

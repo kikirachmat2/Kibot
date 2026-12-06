@@ -489,6 +489,10 @@ class SatelliteSwingManager:
                                     if str(st.get("status") or "").upper() in ("FILLED", "CLOSED"):
                                         continue
                                     await self.client.cancel_order(pair, str(tp_oid))
+                                    try:
+                                        self.db.execute("UPDATE satellite_positions SET tp_order_id = NULL WHERE id = ?", (pid,))
+                                    except Exception:
+                                        pass
                                 res_mfe = await self.client.place_sell_order(pair, mfe_exit_p, float(pos["qty"]), order_type="MARKET")
                                 if res_mfe and (res_mfe.get("orderId") or res_mfe.get("order_id")):
                                     mfe_exit_ok = True

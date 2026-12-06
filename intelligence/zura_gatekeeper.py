@@ -167,6 +167,15 @@ def check_kibot_gate(max_age_sec: float = DEFAULT_GATE_MAX_AGE_SEC) -> Dict[str,
             "gate": data,
         }
 
+    cro = data.get("kael_cro_overrides") or {}
+    if str(cro.get("drawdown_shield_mode") or data.get("drawdown_shield_mode") or "").upper() == "CRITICAL_DEFENSE":
+        return {
+            "allowed": False,
+            "reason_code": "CRITICAL_DEFENSE",
+            "reason": "Kael CRO CRITICAL_DEFENSE aktif: buy baru diblokir.",
+            "gate": data,
+        }
+
     return {"allowed": True, "reason_code": "ALLOWED", "reason": "Gate OK", "gate": data}
 
 
