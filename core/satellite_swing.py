@@ -467,7 +467,7 @@ class SatelliteSwingManager:
                 pair_atr_pct = 1.5
                 try:
                     with self.db.get_connection() as conn:
-                        krow = conn.execute("SELECT range_24h_pct FROM indodax_coin_knowledge WHERE pair = ?", (pair.lower(),)).fetchone()
+                        krow = conn.execute("SELECT range_24h_pct FROM indodax_coin_knowledge WHERE UPPER(pair) = UPPER(?)", (pair,)).fetchone()
                         if krow and krow[0] is not None:
                             pair_atr_pct = max(0.5, min(4.0, float(krow[0]) / 4.0))
                 except Exception:
@@ -490,7 +490,9 @@ class SatelliteSwingManager:
                                         continue
                                     await self.client.cancel_order(pair, str(tp_oid))
                                     try:
-                                        self.db.execute("UPDATE satellite_positions SET tp_order_id = NULL WHERE id = ?", (pid,))
+                                        with self.db.get_connection() as conn:
+                                            conn.execute("UPDATE satellite_positions SET tp_order_id = NULL WHERE id = ?", (pid,))
+                                            conn.commit()
                                     except Exception:
                                         pass
                                 res_mfe = await self.client.place_sell_order(pair, mfe_exit_p, float(pos["qty"]), order_type="MARKET")
@@ -701,7 +703,8 @@ class SatelliteSwingManager:
                         cand = None
                     elif float(walls.get("bid_wall_price") or 0.0) > 0 and float(walls.get("suggested_bid_price") or 0.0) > 0:
                         snapped = IndodaxClient.snap_price(float(walls["suggested_bid_price"]), prec, round_down=True)
-                        t_info = (summaries or {}).get(cand["pair"].lower()) or (summaries or {}).get(cand["pair"].lower().replace("_", "")) or {}
+                        tickers_map = (summaries.get("tickers") if isinstance(summaries, dict) and isinstance(summaries.get("tickers"), dict) else summaries) or {}
+                        t_info = tickers_map.get(cand["pair"].lower()) or tickers_map.get(cand["pair"].lower().replace("_", "")) or {}
                         best_ask = float(t_info.get("sell") or 0.0)
                         maker_ok = (best_ask <= 0.0) or (snapped < best_ask)
                         if 0 < snapped <= cand["limit_price"] * 1.005 and maker_ok:

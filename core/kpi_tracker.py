@@ -90,7 +90,7 @@ class KPITracker:
                 try:
                     bal_raw = self.db.get_state("last_balance_snapshot", "{}")
                     bal = json.loads(bal_raw or "{}")
-                    free_idr = float(bal.get("free_idr") or bal.get("IDR") or 0.0)
+                    free_idr = float(bal.get("free_idr") or bal.get("idr") or bal.get("IDR") or 0.0)
                 except Exception:
                     free_idr = 0.0
             wins = sum(1 for r in closed if float(r["net_profit_idr"] or 0.0) > 0)

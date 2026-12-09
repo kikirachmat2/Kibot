@@ -12,31 +12,49 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Any, Optional
 
-CANDIDATE_CONFIG_PATHS = [
-    os.getenv("ZURA_ADAPTIVE_CONFIG_PATH"),
-    "/home/ubuntu/zura-core/data/zura_adaptive_config.json",
-    os.path.expanduser("~/Documents/Web Develop/Personal AI/data/zura_adaptive_config.json"),
-]
+def _resolve_candidates(env_var: str, static_list: list) -> list:
+    val = os.getenv(env_var)
+    return [val, *static_list] if val else list(static_list)
 
-CANDIDATE_GATE_PATHS = [
-    os.getenv("KIBOT_GATE_PATH"),
-    "/home/ubuntu/zura-core/gates/kibot_gate.json",
-    os.path.expanduser("~/Documents/Web Develop/Personal AI/gates/kibot_gate.json"),
-]
 
-CANDIDATE_ZURA_DB_PATHS = [
-    os.getenv("ZURA_DB_PATH"),
-    "/home/ubuntu/zura-core/data/zura.db",
-    os.path.expanduser("~/Documents/Web Develop/Personal AI/data/zura.db"),
-]
+def _gate_max_age_sec() -> float:
+    return float(os.getenv("KIBOT_GATE_MAX_AGE_SEC", "900.0"))
 
-CANDIDATE_ADVISORY_SCRIPTS = [
-    os.getenv("ZURA_ADVISORY_SCRIPT"),
-    "/home/ubuntu/zura-core/scripts/zura_advisory.py",
-    os.path.expanduser("~/Documents/Web Develop/Personal AI/scripts/zura_advisory.py"),
-]
 
-DEFAULT_GATE_MAX_AGE_SEC = float(os.getenv("KIBOT_GATE_MAX_AGE_SEC", "900.0"))
+def _candidate_config_paths() -> list:
+    return _resolve_candidates("ZURA_ADAPTIVE_CONFIG_PATH", [
+        "/home/ubuntu/zura-core/data/zura_adaptive_config.json",
+        os.path.expanduser("~/Documents/Web Develop/Personal AI/data/zura_adaptive_config.json"),
+    ])
+
+
+def _candidate_gate_paths() -> list:
+    return _resolve_candidates("KIBOT_GATE_PATH", [
+        "/home/ubuntu/zura-core/gates/kibot_gate.json",
+        os.path.expanduser("~/Documents/Web Develop/Personal AI/gates/kibot_gate.json"),
+    ])
+
+
+def _candidate_zura_db_paths() -> list:
+    return _resolve_candidates("ZURA_DB_PATH", [
+        "/home/ubuntu/zura-core/data/zura.db",
+        os.path.expanduser("~/Documents/Web Develop/Personal AI/data/zura.db"),
+    ])
+
+
+def _candidate_advisory_scripts() -> list:
+    return _resolve_candidates("ZURA_ADVISORY_SCRIPT", [
+        "/home/ubuntu/zura-core/scripts/zura_advisory.py",
+        os.path.expanduser("~/Documents/Web Develop/Personal AI/scripts/zura_advisory.py"),
+    ])
+
+
+# Backward-compatible module attributes
+CANDIDATE_CONFIG_PATHS = _candidate_config_paths()
+CANDIDATE_GATE_PATHS = _candidate_gate_paths()
+CANDIDATE_ZURA_DB_PATHS = _candidate_zura_db_paths()
+CANDIDATE_ADVISORY_SCRIPTS = _candidate_advisory_scripts()
+DEFAULT_GATE_MAX_AGE_SEC = _gate_max_age_sec()
 
 
 def _first_existing(paths) -> Optional[Path]:
@@ -64,7 +82,7 @@ def read_zura_gate() -> Dict[str, Any]:
 def is_system_paused() -> bool:
     verified_clean = False
 
-    gate_path = _first_existing(CANDIDATE_GATE_PATHS)
+    gate_path = _first_existing(_candidate_gate_paths())
     if gate_path:
         try:
             gate_data = json.loads(gate_path.read_text(encoding="utf-8"))
@@ -81,10 +99,11 @@ def is_system_paused() -> bool:
         except Exception:
             return True
 
-    db_path = _first_existing(CANDIDATE_ZURA_DB_PATHS)
+    db_path = _first_existing(_candidate_zura_db_paths())
     if db_path:
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
+            from contextlib import closing
+            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)) as conn:
                 cur = conn.cursor()
                 cur.execute("SELECT value FROM system_state WHERE key = 'system_paused'")
                 row = cur.fetchone()
@@ -96,7 +115,7 @@ def is_system_paused() -> bool:
         except Exception:
             return True
 
-    cfg_path = _first_existing(CANDIDATE_CONFIG_PATHS)
+    cfg_path = _first_existing(_candidate_config_paths())
     if cfg_path:
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -109,8 +128,9 @@ def is_system_paused() -> bool:
     return not verified_clean
 
 
-def check_kibot_gate(max_age_sec: float = DEFAULT_GATE_MAX_AGE_SEC) -> Dict[str, Any]:
-    gate_path = _first_existing(CANDIDATE_GATE_PATHS)
+def check_kibot_gate(max_age_sec: Optional[float] = None) -> Dict[str, Any]:
+    max_age_sec = _gate_max_age_sec() if max_age_sec is None else float(max_age_sec)
+    gate_path = _first_existing(_candidate_gate_paths())
     if not gate_path:
         return {
             "allowed": False,
@@ -137,6 +157,23 @@ def check_kibot_gate(max_age_sec: float = DEFAULT_GATE_MAX_AGE_SEC) -> Dict[str,
             "allowed": False,
             "reason_code": "GATE_FILE_EXPIRED",
             "reason": f"Gate Zura kedaluwarsa (usia {age:.1f}s > batas {max_age_sec:.0f}s). Trading ditahan.",
+            "gate": data,
+        }
+
+    if data.get("allowed") is False or data.get("paused") is True:
+        return {
+            "allowed": False,
+            "reason_code": "GATE_EXPLICITLY_BLOCKED",
+            "reason": str(data.get("reason") or "Gate secara eksplisit memblokir transaksi."),
+            "gate": data,
+        }
+
+    brain_ok_at = float(data.get("brain_ok_at") or 0.0)
+    if brain_ok_at <= 0.0 or (now - brain_ok_at) > 3600.0:
+        return {
+            "allowed": False,
+            "reason_code": "BRAIN_HEALTH_STALE",
+            "reason": "Zura brain_ok_at hilang atau kedaluwarsa (>3600s). Trading ditahan (Fail-Closed).",
             "gate": data,
         }
 
@@ -176,6 +213,15 @@ def check_kibot_gate(max_age_sec: float = DEFAULT_GATE_MAX_AGE_SEC) -> Dict[str,
             "gate": data,
         }
 
+    risk_mult = data.get("risk_size_multiplier")
+    if risk_mult is not None and float(risk_mult) <= 0.0:
+        return {
+            "allowed": False,
+            "reason_code": "RISK_MULTIPLIER_ZERO",
+            "reason": "risk_size_multiplier <= 0.0 dari Kael CRO. Trading ditahan.",
+            "gate": data,
+        }
+
     return {"allowed": True, "reason_code": "ALLOWED", "reason": "Gate OK", "gate": data}
 
 
@@ -195,7 +241,7 @@ def consult_zura_for_trade(
             "reason": gate_res.get("reason", "Ditolak oleh Zura Gate."),
         }
 
-    script_path = _first_existing(CANDIDATE_ADVISORY_SCRIPTS)
+    script_path = _first_existing(_candidate_advisory_scripts())
     if not script_path:
         return {
             "is_approved": False,
@@ -205,8 +251,11 @@ def consult_zura_for_trade(
         }
 
     zura_root = script_path.parent.parent
-    venv_python = zura_root / "venv" / "bin" / "python3"
-    python_bin = str(venv_python) if venv_python.exists() else (sys.executable or "python3")
+    venv_python = next(
+        (p for p in (zura_root / ".venv" / "bin" / "python3", zura_root / "venv" / "bin" / "python3") if p.exists()),
+        None,
+    )
+    python_bin = str(venv_python) if venv_python else (sys.executable or "python3")
 
     payload = {
         "pair": pair,
@@ -225,7 +274,14 @@ def consult_zura_for_trade(
             cwd=str(zura_root),
         )
         if res.returncode == 0 and res.stdout.strip():
-            verdict = json.loads(res.stdout.strip())
+            raw_out = res.stdout.strip()
+            try:
+                verdict = json.loads(raw_out)
+            except Exception:
+                s_idx, e_idx = raw_out.find("{"), raw_out.rfind("}")
+                if s_idx == -1 or e_idx <= s_idx:
+                    raise
+                verdict = json.loads(raw_out[s_idx : e_idx + 1])
             if not isinstance(verdict, dict) or "is_approved" not in verdict:
                 return {
                     "is_approved": False,

@@ -49,7 +49,8 @@ class PortfolioTracker:
         """
         Record an executed buy/sell trade and update position cost basis.
         """
-        base_asset = pair.upper().replace("_IDR", "").replace("IDR", "")
+        p_up = pair.upper()
+        base_asset = p_up[:-4] if p_up.endswith("_IDR") else (p_up[:-3] if p_up.endswith("IDR") and len(p_up) > 3 else p_up)
         side = side.upper()
         otype = str(order_type or "LIMIT").upper()
 
@@ -230,6 +231,8 @@ class PortfolioTracker:
         asset_values = {}
 
         for asset, pos in positions.items():
+            if str(asset).upper() == "IDR":
+                continue
             price = asset_prices.get(asset, 0.0)
             val = pos.amount * price
             asset_values[asset] = val

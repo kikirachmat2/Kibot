@@ -11,12 +11,16 @@ Supports:
 Note: Bot is PURE BUY-ONLY. Sells and withdrawals are executed manually by Supervisor in Indodax app.
 """
 
+import re
 from typing import Dict, Any, Optional, List
 import os
 import time
 import json
 import asyncio
 from datetime import datetime, timezone, timedelta
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from storage.database import Database
 from core.portfolio import PortfolioTracker
@@ -28,6 +32,20 @@ from config.fees import IDR_BUY_FEES, IDR_SELL_FEES
 from config.settings import settings
 
 WIB = timezone(timedelta(hours=7))
+
+
+def _parse_idr_amount(raw: str) -> float:
+    """Parses Indonesian/English numeric strings safely (e.g. '100000.00', '100.000', '100,000.50')."""
+    s = re.sub(r"^(?:rp\.?\s*)", "", str(raw or "").strip(), flags=re.I).replace(" ", "").replace("_", "")
+    if not s:
+        raise ValueError("Empty amount")
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?", s):
+        s = s.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", s):
+        s = s.replace(",", "")
+    else:
+        s = s.replace(",", "")
+    return float(s)
 
 
 class KiBotV3Orchestrator:
@@ -175,18 +193,34 @@ class KiBotV3Orchestrator:
           or raises RuntimeError and alerts on order failure without recording phantom trades.
         """
         # ── 0. ZURA GATEKEEPER / CIRCUIT BREAKER CHECK (FAIL-CLOSED) ──
-        if not self.paper_mode and isinstance(self.indodax_client, IndodaxClient):
+        if not self.paper_mode:
             try:
                 from intelligence.zura_gatekeeper import check_kibot_gate
                 gate_res = check_kibot_gate()
                 if not gate_res.get("allowed"):
                     msg = f"Topup deployment diblokir oleh Zura Gatekeeper ({gate_res.get('reason_code')}): {gate_res.get('reason')}"
                     print(f"⛔ {msg}", flush=True)
-                    return {"success": False, "reason": gate_res.get("reason_code", "ZURA_GATE_BLOCKED"), "error": msg}
+                    return {
+                        "success": False,
+                        "total_deployed_idr": 0.0,
+                        "executed_summary": [],
+                        "deploy_breakdown": {},
+                        "reason": gate_res.get("reason_code", "ZURA_GATE_BLOCKED"),
+                        "error": msg,
+                        "errors": [msg],
+                    }
             except Exception as gate_err:
                 msg = f"Topup deployment diblokir (fail-closed gate error): {gate_err}"
                 print(f"⛔ {msg}", flush=True)
-                return {"success": False, "reason": "ZURA_GATE_ERROR", "error": msg}
+                return {
+                    "success": False,
+                    "total_deployed_idr": 0.0,
+                    "executed_summary": [],
+                    "deploy_breakdown": {},
+                    "reason": "ZURA_GATE_ERROR",
+                    "error": msg,
+                    "errors": [msg],
+                }
 
         # ── 1. GUARDRAIL CHECK: Single Trade Limit (Task 1) ──
         if amount_idr > self.settings.MAX_SINGLE_TRADE_IDR:
@@ -552,7 +586,8 @@ class KiBotV3Orchestrator:
 
                 if now_dt >= exp_dt:
                     pair = order["pair"]
-                    asset = pair.replace("_IDR", "").replace("IDR", "").upper()
+                    p_up = str(pair).upper()
+                    asset = p_up[:-4] if p_up.endswith("_IDR") else (p_up[:-3] if p_up.endswith("IDR") and len(p_up) > 3 else p_up)
                     prices = self.get_current_prices([asset])
                     mkt_price = prices.get(asset, order["price"])
 
@@ -608,10 +643,53 @@ class KiBotV3Orchestrator:
                         except Exception:
                             pass
 
+                        cancel_ok = False
+                        already_filled = False
                         try:
                             await self.indodax_client.cancel_order(pair, order["order_id"])
+                            cancel_ok = True
                         except Exception as ce:
                             print(f"⚠️ Cancel order warning for {order['order_id']}: {ce}", flush=True)
+                            try:
+                                ost2 = await self.indodax_client.get_order_status(pair, order["order_id"])
+                                st2 = str(ost2.get("status") or "").upper()
+                                if st2 in ("FILLED", "CLOSED"):
+                                    already_filled = True
+                                    fill_p = float(ost2.get("price") or order["price"] or mkt_price)
+                                    fill_q = float(ost2.get("executedQty") or ost2.get("origQty") or order["amount"])
+                                    self.portfolio.record_trade(
+                                        pair=pair,
+                                        side="BUY",
+                                        price=fill_p,
+                                        amount=fill_q,
+                                        fee=round(order["amount_idr"] * (IDR_BUY_FEES.maker_pct / 100.0), 2),
+                                        fee_asset="IDR",
+                                        is_paper=False,
+                                        order_type="LIMIT",
+                                    )
+                                    self.portfolio.update_open_order_status(order["id"], "FILLED")
+                                    expired_results.append({
+                                        "order_id": order["order_id"],
+                                        "asset": asset,
+                                        "amount_idr": order["amount_idr"],
+                                        "status": "FILLED",
+                                    })
+                                elif st2 in ("CANCELED", "CANCELLED"):
+                                    cancel_ok = True
+                            except Exception:
+                                pass
+
+                        if already_filled:
+                            continue
+                        if not cancel_ok:
+                            print(f"⛔ Skip fallback MARKET buy for {order['order_id']}: cancel not confirmed (anti double-buy).", flush=True)
+                            expired_results.append({
+                                "order_id": order["order_id"],
+                                "asset": asset,
+                                "amount_idr": order["amount_idr"],
+                                "status": "CANCEL_VERIFY_FAILED",
+                            })
+                            continue
 
                         fallback_qty = round(float(order["amount_idr"]) / mkt_price, 8) if mkt_price > 0 else float(order["amount"])
                         try:
@@ -633,6 +711,8 @@ class KiBotV3Orchestrator:
                         except Exception as fe:
                             order_success = False
                             print(f"❌ Fallback market order failed: {fe}", flush=True)
+                            if self.paper_mode:
+                                self.portfolio.deposit_cash(float(order["amount_idr"]))
 
                     status = "EXPIRED_MARKET_FILLED" if order_success else "EXPIRED_FAILED"
                     self.portfolio.update_open_order_status(order["id"], status)
@@ -709,7 +789,7 @@ class KiBotV3Orchestrator:
             }
 
             pnl_req = 8.0 if is_micro_portfolio else 25.0
-            fg_req = 68 if (is_micro_portfolio and pnl_pct >= 6.0) else (0 if is_micro_portfolio else 78)
+            fg_req = 0 if (is_micro_portfolio and pnl_pct >= 8.0) else (68 if is_micro_portfolio else 78)
             if pnl_pct < pnl_req and not (is_micro_portfolio and fg_score >= 68 and pnl_pct >= 6.0):
                 check["reason"] = f"Floating profit {pnl_pct:+.1f}% < +{pnl_req:.1f}% target"
             elif fg_req > 0 and fg_score < fg_req:
@@ -829,7 +909,7 @@ class KiBotV3Orchestrator:
             if not args:
                 return "❌ Format salah: /topup <jumlah_idr>"
             try:
-                amount = float(args[0].replace(",", "").replace(".", ""))
+                amount = _parse_idr_amount(args[0])
                 if amount <= 0:
                     return "❌ Jumlah topup harus lebih dari 0."
 
@@ -915,7 +995,7 @@ class KiBotV3Orchestrator:
             if not args:
                 return "❌ Format salah: /smartdca <jumlah_idr> [diskon_persen]"
             try:
-                amount = float(args[0].replace(",", "").replace(".", ""))
+                amount = _parse_idr_amount(args[0])
                 if amount <= 0:
                     return "❌ Jumlah topup harus lebih dari 0."
                 discount_pct = float(args[1]) / 100.0 if len(args) > 1 else 0.003
@@ -1423,9 +1503,10 @@ class KiBotV3Orchestrator:
                             alert = self.event_detector.format_telegram_alert(ev, disposal_info=disposal)
                             await self.reporter.send_message(alert)
 
-                        # 3. Manual IDR cash withdrawal
+                        # 3. Manual IDR cash withdrawal (skip if already reconciled from exchange)
                         elif ev.event_type == "manual_withdraw":
-                            self.portfolio.withdraw_cash(ev.amount)
+                            if self.paper_mode:
+                                self.portfolio.withdraw_cash(ev.amount)
                             alert = self.event_detector.format_telegram_alert(ev)
                             await self.reporter.send_message(alert)
 

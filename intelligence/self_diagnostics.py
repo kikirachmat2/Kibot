@@ -30,8 +30,16 @@ class SelfDiagnostics:
     ):
         self.db_path = db_path
         self.log_path = log_path
-        self.api_key = api_key or os.environ.get("INDODAX_API_KEY")
-        self.api_secret = api_secret or os.environ.get("INDODAX_API_SECRET")
+        self.api_key = api_key if api_key is not None else os.environ.get("INDODAX_API_KEY")
+        self.api_secret = (
+            api_secret
+            if api_secret is not None
+            else (
+                os.environ.get("INDODAX_SECRET_KEY")
+                or os.environ.get("INDODAX_SECRET")
+                or os.environ.get("INDODAX_API_SECRET")
+            )
+        )
 
     def check_disk_usage(self, path: str = "/") -> Dict[str, Any]:
         """Checks partition disk usage and warns if exceeding 80%."""
@@ -49,16 +57,33 @@ class SelfDiagnostics:
             return {"status": "ERROR", "error": str(e)}
 
     def check_clock_synchronization(self, max_skew_seconds: float = 1.0) -> Dict[str, Any]:
-        """Validates host clock against monotonic and UTC epoch drift.
+        """Validates host clock against Indodax server_time (with offline monotonic fallback)."""
+        import urllib.request
+        import json as _json
 
-        Ensures host system time is strictly monotonic and reasonable to prevent Indodax nonce reject.
-        """
         now = time.time()
-        utc_now = datetime.now(timezone.utc).timestamp()
-        skew = abs(now - utc_now)
+        skew = 0.0
+        source = "local_fallback"
+        try:
+            req = urllib.request.Request(
+                "https://indodax.com/api/server_time",
+                headers={"User-Agent": "KiBotV3-Diagnostics/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                if resp.status == 200:
+                    data = _json.loads(resp.read().decode("utf-8"))
+                    srv_ms = float(data.get("server_time") or 0.0)
+                    if srv_ms > 0:
+                        skew = abs(now - (srv_ms / 1000.0))
+                        source = "indodax_server_time"
+        except Exception:
+            skew = 0.0
+            source = "local_fallback"
+
         return {
             "epoch_timestamp": now,
             "skew_seconds": round(skew, 4),
+            "source": source,
             "status": "HEALTHY" if skew <= max_skew_seconds else "CLOCK_SKEW_EXCEEDED",
         }
 
@@ -73,14 +98,15 @@ class SelfDiagnostics:
         }
 
     def check_log_errors_24h(self) -> Dict[str, Any]:
-        """Scans log file for ERROR and CRITICAL entries within last 24h."""
+        """Scans trailing log lines for ERROR and CRITICAL entries."""
+        from collections import deque
         if not os.path.exists(self.log_path):
             return {"error_count": 0, "status": "HEALTHY", "details": "Log file not yet created"}
 
         error_entries = []
         try:
             with open(self.log_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
+                for line in deque(f, maxlen=2000):
                     if "ERROR" in line or "CRITICAL" in line:
                         error_entries.append(line.strip())
 
@@ -102,6 +128,7 @@ class SelfDiagnostics:
         all_healthy = (
             disk.get("status") == "HEALTHY"
             and clock.get("status") == "HEALTHY"
+            and creds.get("status") == "HEALTHY"
             and logs.get("status") == "HEALTHY"
         )
 

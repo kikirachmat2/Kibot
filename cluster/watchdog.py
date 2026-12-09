@@ -71,13 +71,21 @@ class WatchdogManager:
             return {"total_gb": 0.0, "used_pct": 0.0, "is_critical": False}
 
     def create_database_backup(self) -> str:
-        """Create a timestamped copy of the SQLite database."""
+        """Create a consistent timestamped copy of the SQLite database."""
+        import sqlite3
         if not os.path.exists(self.db_path):
             return ""
 
         timestamp = int(time.time())
         dest_file = os.path.join(self.backup_dir, f"kibot_v3_backup_{timestamp}.db")
-        shutil.copy2(self.db_path, dest_file)
+        try:
+            with sqlite3.connect(self.db_path, timeout=5.0) as src:
+                with sqlite3.connect(dest_file) as dst:
+                    src.backup(dst)
+        except sqlite3.DatabaseError:
+            if os.path.exists(dest_file):
+                os.remove(dest_file)
+            shutil.copy2(self.db_path, dest_file)
         return dest_file
 
     def purge_old_backups(self, retention_days: int = 90) -> int:
@@ -149,7 +157,7 @@ class WatchdogManager:
             print(f"❌ Failed to send Watchdog Telegram alert: {e}", flush=True)
             return False
 
-    def restart_remote_service_ssh(self, ssh_host: str, service_name: str = "kibot_v3") -> bool:
+    def restart_remote_service_ssh(self, ssh_host: str, service_name: str = "kibot-v3-core.service") -> bool:
         """
         Attempts to restart SG1 service via SSH key authentication.
         """
@@ -223,7 +231,11 @@ def run_watchdog_loop():
             # 3. Check periodic backup (every 6 hours)
             now = time.time()
             if now - last_backup_time >= 21600:
-                print("📦 Running periodic backup check & old backup purge...", flush=True)
+                print("📦 Running periodic backup & old backup purge...", flush=True)
+                try:
+                    manager.create_database_backup()
+                except Exception as bk_err:
+                    print(f"⚠️ Backup skipped/failed: {bk_err}", flush=True)
                 manager.purge_old_backups(retention_days=30)
                 last_backup_time = now
 

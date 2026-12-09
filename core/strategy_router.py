@@ -432,13 +432,23 @@ class StrategyRouter:
                 INSERT INTO strategy_sandbox (strategy_id, spec_json, status, rejection_reason, updated_at)
                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(strategy_id) DO UPDATE SET
-                    spec_json = excluded.spec_json,
+                    spec_json = CASE
+                        WHEN strategy_sandbox.status IN ('LIVE_ELIGIBLE', 'AWAITING_ZURA_APPROVAL')
+                             AND excluded.status = 'REJECTED_SAFETY'
+                        THEN strategy_sandbox.spec_json
+                        ELSE excluded.spec_json
+                    END,
                     status = CASE
                         WHEN strategy_sandbox.status IN ('LIVE_ELIGIBLE', 'AWAITING_ZURA_APPROVAL')
                         THEN strategy_sandbox.status
                         ELSE excluded.status
                     END,
-                    rejection_reason = excluded.rejection_reason,
+                    rejection_reason = CASE
+                        WHEN strategy_sandbox.status IN ('LIVE_ELIGIBLE', 'AWAITING_ZURA_APPROVAL')
+                             AND excluded.status = 'REJECTED_SAFETY'
+                        THEN strategy_sandbox.rejection_reason
+                        ELSE excluded.rejection_reason
+                    END,
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (sid, json.dumps(proposal), status, reason_str),
