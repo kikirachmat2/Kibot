@@ -64,13 +64,22 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("SATELLITE_ENABLED", "true").lower() == "true"
     )
     SATELLITE_ALLOC_PCT: float = Field(
-        default_factory=lambda: min(0.20, max(0.05, float(os.getenv("SATELLITE_ALLOC_PCT", "0.15"))))
+        default_factory=lambda: min(0.20, max(0.10, float(os.getenv("SATELLITE_ALLOC_PCT", "0.16"))))
     )
     SATELLITE_MIN_TRADE_IDR: float = Field(
-        default_factory=lambda: float(os.getenv("SATELLITE_MIN_TRADE_IDR", "30000.0"))
+        default_factory=lambda: float(os.getenv("SATELLITE_MIN_TRADE_IDR", "15000.0"))
     )
     SATELLITE_MAX_TRADE_IDR: float = Field(
         default_factory=lambda: float(os.getenv("SATELLITE_MAX_TRADE_IDR", "500000.0"))
+    )
+    SATELLITE_MIN_SLEEVE_PCT: float = Field(default=0.10)
+    SATELLITE_MAX_EXPOSURE_PCT: float = Field(default=0.20)
+    SATELLITE_HARD_SL_PCT: float = Field(default=0.032)
+    SATELLITE_DAILY_LOSS_LIMIT_PCT: float = Field(default=0.02)
+    SATELLITE_MAX_CONSECUTIVE_LOSSES: int = Field(default=2)
+    SATELLITE_LOSS_COOLDOWN_HOURS: int = Field(default=12)
+    SATELLITE_AUTO_CARVE_OUT: bool = Field(
+        default_factory=lambda: os.getenv("SATELLITE_AUTO_CARVE_OUT", "true").lower() == "true"
     )
     SATELLITE_TP_PCT: float = Field(default=0.045)
     SATELLITE_BE_PCT: float = Field(default=0.007)

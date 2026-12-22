@@ -1,3 +1,6 @@
+import os
+os.environ.pop("INDODAX_API_KEY", None)
+os.environ.pop("INDODAX_SECRET", None)
 import json
 import time
 import pytest
@@ -51,3 +54,11 @@ def isolate_zura_gate(tmp_path, monkeypatch):
         monkeypatch.setattr(alloc, "get_target_weights", lambda: (0.70, 0.30), raising=False)
     except Exception:
         pass
+
+
+import pytest
+
+@pytest.fixture(autouse=True)
+def _isolate_indodax_env(monkeypatch):
+    monkeypatch.delenv("INDODAX_API_KEY", raising=False)
+    monkeypatch.delenv("INDODAX_SECRET", raising=False)

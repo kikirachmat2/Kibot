@@ -113,11 +113,15 @@ class KPITracker:
                 (1 if is_paper else 0,),
             ).fetchall()
             peak = 0.0
+            prev_eq = 0.0
             max_dd = 0.0
             for er in eq_rows:
                 eq = float(er["total_equity_idr"] or 0.0)
-                if eq > peak:
+                if peak > 0 and prev_eq > 0 and abs(eq - prev_eq) / prev_eq > 0.20 and closed_count == 0:
                     peak = eq
+                elif eq > peak:
+                    peak = eq
+                prev_eq = eq
                 if peak > 0:
                     dd = (peak - eq) / peak * 100.0
                     if dd > max_dd:

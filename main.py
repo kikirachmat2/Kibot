@@ -1537,6 +1537,8 @@ class KiBotV3Orchestrator:
                         )
                     finally:
                         self.event_detector.set_trade_happened(False)
+                    self._last_balance_snapshot = dict(current_bal)
+                    self._save_last_balance_snapshot(self._last_balance_snapshot)
                     prices = self.get_current_prices()
 
                     for ev in events:
@@ -1545,7 +1547,11 @@ class KiBotV3Orchestrator:
                             alert = self.event_detector.format_telegram_alert(ev)
                             await self.reporter.send_message(alert)
                             # Auto-execute topup via unified method
-                            res = await self._execute_topup_deployment(ev.amount)
+                            _topup_amt = ev.amount
+                            if hasattr(self, "satellite") and getattr(self.settings, "SATELLITE_ENABLED", True):
+                                _sp = self.satellite.allocate_from_topup(ev.amount)
+                                _topup_amt = float(_sp.get("core_idr") or ev.amount)
+                            res = await self._execute_topup_deployment(_topup_amt)
                             if res["success"]:
                                 if not self.paper_mode:
                                     current_bal = await self.indodax_client.get_balance()
@@ -1665,6 +1671,24 @@ class KiBotV3Orchestrator:
                         news_sent = str((gate_intel.get("trader_calls_sentiment") or {}).get("sentiment") or "NEUTRAL").upper()
                     except Exception as gerr:
                         print(f"⚠️ read_zura_gate warning: {gerr}", flush=True)
+                    if not self.paper_mode and hasattr(self.satellite, "ensure_trading_sleeve_funded"):
+                        try:
+                            _free_idr_s = float((current_bal.get("idr") if isinstance(current_bal.get("idr"), (int, float)) else (current_bal.get("idr") or {}).get("free", 0.0)) or 0.0)
+                            _btc_q_s = float((current_bal.get("btc") if isinstance(current_bal.get("btc"), (int, float)) else (current_bal.get("btc") or {}).get("free", 0.0)) or 0.0)
+                            _sat_res = self.satellite.get_reserved_idr()
+                            _cf_res = await self.satellite.ensure_trading_sleeve_funded(
+                                total_equity_idr=total_eq_sat,
+                                free_idr=max(0.0, _free_idr_s - _sat_res),
+                                btc_qty=_btc_q_s,
+                                btc_price=float(prices_sat.get("BTC") or 0.0),
+                                btc_24h_pct=float(uni_sat.get("btc_24h_pct") or 0.0),
+                                fng_score=fg_sat,
+                            )
+                            if _cf_res.get("status") in ("CARVEOUT_PLACED", "CARVEOUT_FILLED"):
+                                self.event_detector.set_trade_happened(True)
+                                current_bal = await self.indodax_client.get_balance()
+                        except Exception as _cf_err:
+                            print(f"⚠️ Sleeve funding check warning: {_cf_err}", flush=True)
                     await self.satellite.run_cycle(
                         total_equity_idr=total_eq_sat,
                         fng_score=fg_sat,

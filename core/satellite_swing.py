@@ -119,17 +119,166 @@ class SatelliteSwingManager:
         self.add_dry_powder(sat_idr)
         return {"core_idr": core_idr, "sat_idr": sat_idr}
 
+    def get_open_notional_idr(self) -> float:
+        with self.db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(notional_idr), 0.0) FROM satellite_positions WHERE is_shadow = 0 AND status IN ('BUY_PENDING', 'TP_PENDING')"
+            ).fetchone()
+            return round(float((row[0] if row else 0.0) or 0.0), 2)
+
     def compute_slot_budget(self, total_equity_idr: float) -> tuple:
-        """Computes (slots, slot_budget_idr) based on equity & available dry powder."""
+        """Computes (slots, slot_budget_idr) enforcing the 20% hard equity exposure ceiling."""
         dry = self.get_dry_powder_idr()
-        min_trade = float(getattr(settings, "SATELLITE_MIN_TRADE_IDR", 30000.0))
-        max_trade = float(getattr(settings, "SATELLITE_MAX_TRADE_IDR", 500000.0))
-        if dry < min_trade:
+        min_trade = float(getattr(self.settings, "SATELLITE_MIN_TRADE_IDR", 15000.0))
+        max_trade = float(getattr(self.settings, "SATELLITE_MAX_TRADE_IDR", 500000.0))
+        max_exp_pct = float(getattr(self.settings, "SATELLITE_MAX_EXPOSURE_PCT", 0.20))
+        alloc_pct = float(getattr(self.settings, "SATELLITE_ALLOC_PCT", 0.16))
+        open_notional = self.get_open_notional_idr()
+        remaining_cap = max(0.0, round(total_equity_idr * max_exp_pct - open_notional, 2))
+        effective_dry = min(dry, remaining_cap)
+        if effective_dry < min_trade:
             return (0, 0.0)
-        target_cap = max(min_trade, min(max_trade, round(total_equity_idr * 0.15, 0)))
-        budget = min(dry, target_cap)
-        slots = max(1, int(dry // budget)) if budget > 0 else 0
+        target_cap = max(min_trade, min(max_trade, round(total_equity_idr * alloc_pct, 0)))
+        budget = min(effective_dry, target_cap)
+        slots = max(1, int(effective_dry // budget)) if budget > 0 else 0
         return (slots, budget)
+
+    def check_risk_circuit_breakers(self, total_equity_idr: float) -> Dict[str, Any]:
+        """Enforces 12h 2-loss cooldown, -2% 24h realized loss limit, and 20% exposure cap."""
+        now_ts = datetime.now(timezone.utc).timestamp()
+        cooldown_until = self._get_float_state("sat_loss_cooldown_until", 0.0)
+        consec = int(self._get_float_state("sat_consecutive_losses", 0.0))
+        open_notional = self.get_open_notional_idr()
+        max_exp = round(total_equity_idr * float(getattr(self.settings, "SATELLITE_MAX_EXPOSURE_PCT", 0.20)), 2)
+
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with self.db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(net_profit_idr), 0.0) FROM satellite_positions WHERE is_shadow = 0 AND closed_at >= ?",
+                (cutoff_iso,),
+            ).fetchone()
+            daily_pnl = round(float((row[0] if row else 0.0) or 0.0), 2)
+
+        daily_limit = -abs(round(total_equity_idr * float(getattr(self.settings, "SATELLITE_DAILY_LOSS_LIMIT_PCT", 0.02)), 2))
+        if now_ts < cooldown_until:
+            return {"allowed": False, "reason": "CONSECUTIVE_LOSS_COOLDOWN", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+        if total_equity_idr > 0 and daily_pnl <= daily_limit:
+            return {"allowed": False, "reason": f"DAILY_LOSS_LIMIT_HIT ({daily_pnl:.0f} <= {daily_limit:.0f})", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+        if total_equity_idr > 0 and open_notional >= max_exp:
+            return {"allowed": False, "reason": f"MAX_20PCT_EXPOSURE_REACHED ({open_notional:.0f} >= {max_exp:.0f})", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+        return {"allowed": True, "reason": "OK", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+
+    async def ensure_trading_sleeve_funded(
+        self,
+        total_equity_idr: float,
+        free_idr: float,
+        btc_qty: float,
+        btc_price: float,
+        btc_24h_pct: float = 0.0,
+        fng_score: int = 50,
+        summaries: Optional[Dict[str, Any]] = None,
+        pair_rules: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Safely maintains 10%-20% active trading sleeve without touching 80%+ Core Vault."""
+        if total_equity_idr <= 0:
+            return {"status": "NO_EQUITY"}
+
+        # 1. Reconcile any pending Maker Limit carve-out order
+        pending_oid = self.db.get_state("sat_carveout_order_id")
+        if pending_oid and not self.paper_mode:
+            try:
+                st = await self.client.get_order_status("BTC_IDR", str(pending_oid))
+                status_u = str(st.get("status") or "").upper()
+                if status_u in ("FILLED", "CLOSED"):
+                    qty_f = float(st.get("executedQty") or st.get("quantity") or self._get_float_state("sat_carveout_qty", 0.0))
+                    px_f = float(st.get("price") or self._get_float_state("sat_carveout_price", btc_price))
+                    net_idr = round(qty_f * px_f * (1.0 - (IDR_SELL_FEES.maker_pct / 100.0)), 2)
+                    if net_idr > 0:
+                        self.add_dry_powder(net_idr)
+                    self.db.set_state("sat_carveout_order_id", "")
+                    return {"status": "CARVEOUT_FILLED", "added_idr": net_idr}
+                placed_ts = self._get_float_state("sat_carveout_placed_ts", 0.0)
+                if placed_ts > 0 and (datetime.now(timezone.utc).timestamp() - placed_ts) >= 21600:
+                    await self.client.cancel_order("BTC_IDR", str(pending_oid))
+                    self.db.set_state("sat_carveout_order_id", "")
+                    return {"status": "CARVEOUT_CANCELLED_TTL"}
+                return {"status": "CARVEOUT_PENDING", "order_id": pending_oid}
+            except Exception as exc:
+                logger.warning(f"Carveout reconcile warning: {exc}")
+                return {"status": "CARVEOUT_RECONCILE_ERR"}
+
+        open_notional = self.get_open_notional_idr()
+        current_sat_idr = self.get_dry_powder_idr() + open_notional
+        min_floor = total_equity_idr * float(getattr(self.settings, "SATELLITE_MIN_SLEEVE_PCT", 0.10))
+        target_idr = total_equity_idr * float(getattr(self.settings, "SATELLITE_ALLOC_PCT", 0.16))
+        max_cap_idr = total_equity_idr * float(getattr(self.settings, "SATELLITE_MAX_EXPOSURE_PCT", 0.20))
+        min_trade = float(getattr(self.settings, "SATELLITE_MIN_TRADE_IDR", 15000.0))
+
+        if current_sat_idr >= min_floor:
+            return {"status": "ALREADY_FUNDED", "sleeve_idr": round(current_sat_idr, 2)}
+
+        # 2. First use unreserved free IDR if >= min_trade
+        if free_idr >= min_trade:
+            add_amt = min(free_idr, max(0.0, min(target_idr, max_cap_idr) - current_sat_idr))
+            if add_amt >= min_trade:
+                self.add_dry_powder(add_amt)
+                return {"status": "FUNDED_FROM_FREE_IDR", "added_idr": round(add_amt, 2)}
+
+        # 3. Controlled Maker-Limit BTC->IDR carve-out (only when safe & Core BTC > 65%)
+        if self.paper_mode or not bool(getattr(self.settings, "SATELLITE_AUTO_CARVE_OUT", True)):
+            return {"status": "CARVEOUT_DISABLED"}
+        if total_equity_idr < 120_000.0 or btc_24h_pct <= -4.0 or btc_price <= 0:
+            return {"status": "CARVEOUT_GUARD_SKIP"}
+        now_ts = datetime.now(timezone.utc).timestamp()
+        if (now_ts - self._get_float_state("sat_last_carveout_ts", 0.0)) < 86400.0:
+            return {"status": "CARVEOUT_COOLDOWN"}
+
+        gate = self.strategy_router._read_gate_safe() if self.strategy_router else read_zura_gate()
+        if gate.get("system_paused") or str(gate.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE":
+            return {"status": "CARVEOUT_GATE_BLOCKED"}
+
+        btc_val = btc_qty * btc_price
+        if (btc_val / total_equity_idr) <= 0.65:
+            return {"status": "BTC_NOT_OVERWEIGHT"}
+
+        carve_idr = min(round(target_idr - current_sat_idr, 2), round(max_cap_idr - current_sat_idr, 2))
+        max_safe_btc_sell = max(0.0, btc_val - (total_equity_idr * 0.65))
+        carve_idr = min(carve_idr, max_safe_btc_sell)
+        if carve_idr < min_trade:
+            return {"status": "CARVEOUT_BELOW_MIN_TRADE", "carve_idr": round(carve_idr, 2)}
+
+        zura = consult_zura_for_trade(pair="BTC_IDR", action="SELL", amount_idr=carve_idr, price_idr=btc_price, fear_greed_score=fng_score)
+        if not zura.get("is_approved", False):
+            return {"status": "CARVEOUT_ZURA_VETO", "reason": zura.get("reason")}
+
+        try:
+            rules = pair_rules if pair_rules is not None else await self.client.get_pair_rules()
+            rule = rules.get("btcidr") or rules.get("btc_idr") or {}
+            prec = float(rule.get("price_precision") or 1000.0)
+            q_inc = float(rule.get("quantity_increment") or 1e-8)
+            sell_px = IndodaxClient.snap_price(btc_price, prec, round_down=False)
+            sell_qty = IndodaxClient.snap_qty(carve_idr / sell_px, q_inc)
+            if sell_qty <= 0 or (sell_qty * sell_px) < 10_000.0:
+                return {"status": "CARVEOUT_QTY_TOO_SMALL"}
+            res = await self.client.place_sell_order("BTC_IDR", sell_px, sell_qty, order_type="LIMIT")
+            oid = str(res.get("orderId") or res.get("order_id") or "")
+            if oid:
+                self.db.set_state("sat_carveout_order_id", oid)
+                self._set_float_state("sat_carveout_qty", sell_qty)
+                self._set_float_state("sat_carveout_price", sell_px)
+                self._set_float_state("sat_carveout_placed_ts", now_ts)
+                self._set_float_state("sat_last_carveout_ts", now_ts)
+                if self.reporter and getattr(self.reporter, "bot_token", None):
+                    await self.reporter.send_message(
+                        f"🔄 <b>AUTO SLEEVE CARVE-OUT (LIMIT MAKER)</b>\n"
+                        f"• Jual {sell_qty:.8f} BTC @ Rp {sell_px:,.0f} (~Rp {sell_qty * sell_px:,.0f})\n"
+                        f"• Tujuan: Isi Trading Sleeve 10%-20% (80%+ Core Vault tetap aman)"
+                    )
+                return {"status": "CARVEOUT_PLACED", "order_id": oid, "carve_idr": round(sell_qty * sell_px, 2)}
+        except Exception as exc:
+            logger.warning(f"Controlled maker carveout failed: {exc}")
+            return {"status": "CARVEOUT_API_ERR", "error": str(exc)}
+        return {"status": "CARVEOUT_SKIPPED"}
 
     def get_status_summary(self, total_equity_idr: float = 0.0) -> Dict[str, Any]:
         slots, budget = self.compute_slot_budget(total_equity_idr)
@@ -414,6 +563,7 @@ class SatelliteSwingManager:
                             self._set_core_reinvest_pending_idr(self.get_core_reinvest_pending_idr() + core_split)
                             prev_realized = self._get_float_state("sat_total_realized_profit_idr", 0.0)
                             self._set_float_state("sat_total_realized_profit_idr", prev_realized + net_profit)
+                            self._set_float_state("sat_consecutive_losses", 0)
                         else:
                             self.add_dry_powder(net_proceeds)
                             prev_realized = self._get_float_state("sat_total_realized_profit_idr", 0.0)
@@ -453,6 +603,71 @@ class SatelliteSwingManager:
                         )
                         conn.commit()
                     continue
+
+                # Hard Stop-Loss (-3.2% BTC/ETH, -3.0% alts) with Anti-Wick Confirmation (live only)
+                if not is_shadow:
+                    sl_pct = float(getattr(self.settings, "SATELLITE_HARD_SL_PCT", 0.032))
+                    if pair not in ("BTC_IDR", "ETH_IDR"):
+                        sl_pct = min(sl_pct, 0.030)
+                    sl_price = float(pos["entry_price"]) * (1.0 - sl_pct)
+                    breach_key = f"sat_sl_breach_{pid}"
+                    if 0 < last_p <= sl_price:
+                        breaches = int(self._get_float_state(breach_key, 0.0)) + 1
+                        self._set_float_state(breach_key, breaches)
+                        if best_bid <= sl_price or breaches >= 2:
+                            sl_exit_ok = True
+                            sl_exit_p = IndodaxClient.snap_price(min(sl_price, last_p), prec, round_down=True)
+                            sl_fee_rate = IDR_SELL_FEES.taker_pct / 100.0
+                            if not is_paper:
+                                sl_exit_ok = False
+                                try:
+                                    if tp_oid:
+                                        st = await self.client.get_order_status(pair, str(tp_oid))
+                                        if str(st.get("status") or "").upper() in ("FILLED", "CLOSED"):
+                                            continue
+                                        await self.client.cancel_order(pair, str(tp_oid))
+                                    res_sl = await self.client.place_sell_order(pair, sl_exit_p, float(pos["qty"]), order_type="MARKET")
+                                    if res_sl and (res_sl.get("orderId") or res_sl.get("order_id")):
+                                        sl_exit_ok = True
+                                except Exception as exc:
+                                    logger.warning(f"Live Hard SL exit failed for {pair} (pid={pid}): {exc}")
+                            if sl_exit_ok:
+                                closed_positions += 1
+                                trade_happened = True
+                                qty = float(pos["qty"])
+                                total_cost = float(pos["total_cost_idr"])
+                                gross = round(qty * sl_exit_p, 2)
+                                sell_fee = round(gross * sl_fee_rate, 2)
+                                net_proceeds = round(gross - sell_fee, 2)
+                                net_profit = round(net_proceeds - total_cost, 2)
+                                self.add_dry_powder(net_proceeds)
+                                prev_realized = self._get_float_state("sat_total_realized_profit_idr", 0.0)
+                                self._set_float_state("sat_total_realized_profit_idr", prev_realized + net_profit)
+                                consec = int(self._get_float_state("sat_consecutive_losses", 0.0)) + 1
+                                self._set_float_state("sat_consecutive_losses", consec)
+                                if consec >= int(getattr(self.settings, "SATELLITE_MAX_CONSECUTIVE_LOSSES", 2)):
+                                    cd_h = float(getattr(self.settings, "SATELLITE_LOSS_COOLDOWN_HOURS", 12))
+                                    self._set_float_state("sat_loss_cooldown_until", datetime.now(timezone.utc).timestamp() + cd_h * 3600.0)
+                                self._set_float_state(breach_key, 0)
+                                with self.db.get_connection() as conn:
+                                    conn.execute(
+                                        "UPDATE satellite_positions SET status = 'CLOSED_SL', exit_price = ?, sell_fee_idr = ?, net_proceeds_idr = ?, net_profit_idr = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                        (sl_exit_p, sell_fee, net_proceeds, net_profit, now_iso, pid),
+                                    )
+                                    conn.commit()
+                                if self.reporter and getattr(self.reporter, "bot_token", None):
+                                    try:
+                                        await self.reporter.send_message(
+                                            f"🛡️ <b>HARD STOP-LOSS TERPICU ({pair})</b>\n"
+                                            f"• Exit: Rp {sl_exit_p:,.0f} | Net PnL: Rp {net_profit:,.0f}\n"
+                                            f"• Consecutive Losses: {consec}"
+                                        )
+                                    except Exception:
+                                        pass
+                                continue
+                    else:
+                        if self._get_float_state(breach_key, 0.0) > 0:
+                            self._set_float_state(breach_key, 0)
 
                 # MFE Trailing Profit Lock (live + shadow)
                 prev_peak = float(pos.get("highest_price") or 0.0)
@@ -660,7 +875,11 @@ class SatelliteSwingManager:
             self.strategy_router.sync_proposals_from_gate()
             self._run_shadow_entries(fng_score, btc_24h_pct, breadth_up_pct, news_sentiment)
 
+        cb = self.check_risk_circuit_breakers(total_equity_idr)
         _, slot_budget = self.compute_slot_budget(total_equity_idr)
+        if not cb.get("allowed", True):
+            logger.info(f"Satellite circuit breaker active: {cb.get('reason')}")
+            slot_budget = 0.0
         entries_placed = 0
         if slot_budget > 0:
             with self.db.get_connection() as conn:
