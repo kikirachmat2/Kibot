@@ -18,3 +18,6 @@ data/*.db
 data/trend_filter_backtest_results.json
 data/momentum_backtest_results.json
 .DS_Store
+
+*.bak*
+data/quant_backtest_latest.json
