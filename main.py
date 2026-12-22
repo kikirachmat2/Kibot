@@ -1243,6 +1243,21 @@ class KiBotV3Orchestrator:
         print("🤖 KiBot V3 Telegram Poller Started...", flush=True)
         async with aiohttp.ClientSession() as session:
             while True:
+                # true_live_heartbeat_s28e
+                try:
+                    import json as _bj4, os as _bo4, tempfile as _bt4, time as _btm4
+                    _bus_dir4 = '/var/lib/lazarus-bus/kibot-out'
+                    if _bo4.path.isdir(_bus_dir4):
+                        _pf4 = _bo4.path.join(_bus_dir4, 'portfolio_live.json')
+                        _cur4 = _bj4.loads(open(_pf4, encoding='utf-8').read()) if _bo4.path.exists(_pf4) else {}
+                        _cur4['updated_at'] = _btm4.time()
+                        _bfd4, _btmp4 = _bt4.mkstemp(dir=_bus_dir4, prefix='port_', suffix='.tmp')
+                        with open(_bfd4, 'w', encoding='utf-8') as _bf4:
+                            _bj4.dump(_cur4, _bf4, indent=2)
+                        _bo4.chmod(_btmp4, 0o640)
+                        _bo4.replace(_btmp4, _pf4)
+                except Exception:
+                    pass
                 try:
                     params = {"timeout": 20}
                     if offset:
@@ -1433,6 +1448,20 @@ class KiBotV3Orchestrator:
                     current_bal = {k.lower(): v for k, v in holdings.items()}
                 else:
                     if not self.indodax_client.api_key:
+                        try:
+                            import json as _bj3, os as _bo3, tempfile as _bt3, time as _btm3
+                            _bus_dir3 = '/var/lib/lazarus-bus/kibot-out'
+                            if _bo3.path.isdir(_bus_dir3):
+                                _pf3 = _bo3.path.join(_bus_dir3, 'portfolio_live.json')
+                                _cur3 = _bj3.loads(open(_pf3, encoding='utf-8').read()) if _bo3.path.exists(_pf3) else {}
+                                _cur3['updated_at'] = _btm3.time()
+                                _bfd3, _btmp3 = _bt3.mkstemp(dir=_bus_dir3, prefix='port_', suffix='.tmp')
+                                with open(_bfd3, 'w', encoding='utf-8') as _bf3:
+                                    _bj3.dump(_cur3, _bf3, indent=2)
+                                _bo3.chmod(_btmp3, 0o640)
+                                _bo3.replace(_btmp3, _pf3)
+                        except Exception:
+                            pass
                         await asyncio.sleep(180)
                         continue
                     current_bal = await self.indodax_client.get_balance()

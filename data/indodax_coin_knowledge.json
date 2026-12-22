@@ -1,13 +1,13 @@
 {
-  "coins_scanned_count": 5,
+  "coins_scanned_count": 415,
   "tier_counts": {
-    "TIER1_BLUECHIP": 1,
-    "TIER2_LIQUID_MIDCAP": 1,
-    "TIER3_WATCHLIST": 1,
-    "BLOCKED_ILLIQUID": 2
+    "TIER1_BLUECHIP": 6,
+    "TIER2_LIQUID_MIDCAP": 9,
+    "TIER3_WATCHLIST": 37,
+    "BLOCKED_ILLIQUID": 363
   },
-  "qualified_coins_count": 2,
-  "btc_24h_pct": -0.71,
-  "breadth_up_pct": 0.0,
-  "updated_at": "2026-12-09T16:06:56.611567+00:00"
+  "qualified_coins_count": 15,
+  "btc_24h_pct": 0.15,
+  "breadth_up_pct": 28.21,
+  "updated_at": "2026-12-22T04:39:41.858012+00:00"
 }

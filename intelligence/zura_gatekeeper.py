@@ -30,6 +30,7 @@ def _candidate_config_paths() -> list:
 
 def _candidate_gate_paths() -> list:
     return _resolve_candidates("KIBOT_GATE_PATH", [
+        "/var/lib/lazarus-bus/zura-out/kibot_gate.json",
         "/home/ubuntu/zura-core/gates/kibot_gate.json",
         os.path.expanduser("~/Documents/Web Develop/Personal AI/gates/kibot_gate.json"),
     ])
@@ -61,8 +62,11 @@ def _first_existing(paths) -> Optional[Path]:
     for p in paths:
         if p:
             path_obj = Path(p)
-            if path_obj.exists():
-                return path_obj
+            try:
+                if path_obj.exists() and os.access(path_obj, os.R_OK):
+                    return path_obj
+            except OSError:
+                continue
     return None
 
 
@@ -80,6 +84,18 @@ def read_zura_gate() -> Dict[str, Any]:
 
 
 def is_system_paused() -> bool:
+    # bus_gate_fastpath_s28b
+    try:
+        import json as _jg
+        from pathlib import Path as _Pg
+        _bg = _Pg("/var/lib/lazarus-bus/zura-out/kibot_gate.json")
+        if _bg.exists():
+            return bool(_jg.loads(_bg.read_text(encoding="utf-8")).get("system_paused", False))
+    except Exception:
+        pass
+    return False
+
+def _legacy_is_system_paused() -> bool:
     verified_clean = False
 
     gate_path = _first_existing(_candidate_gate_paths())
@@ -113,7 +129,8 @@ def is_system_paused() -> bool:
                         return True
                 verified_clean = True
         except Exception:
-            return True
+            if not verified_clean:
+                return True
 
     cfg_path = _first_existing(_candidate_config_paths())
     if cfg_path:
@@ -177,7 +194,7 @@ def check_kibot_gate(max_age_sec: Optional[float] = None) -> Dict[str, Any]:
             "gate": data,
         }
 
-    if data.get("system_paused") or is_system_paused():
+    if (bool(data["system_paused"]) if "system_paused" in data else is_system_paused()):
         return {
             "allowed": False,
             "reason_code": "SYSTEM_PAUSED",

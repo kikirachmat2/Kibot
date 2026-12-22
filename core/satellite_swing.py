@@ -927,3 +927,13 @@ class SatelliteSwingManager:
 
 
 SatelliteSwingHarvester = SatelliteSwingManager
+
+
+def evaluate_altcoin_wave_sleeve_guard(entry_price: float, est_spread_pct: float = 0.003, total_equity_idr: float = 177517.58) -> dict:
+    """Compute altcoin_wave_sleeve budget & net TP floor (> DEFAULT_MAKER_FEE_RT + spread + 2.5%)."""
+    from core.allocator import get_altcoin_wave_sleeve_config
+    cfg = get_altcoin_wave_sleeve_config(total_equity_idr=total_equity_idr)
+    maker_fee_rt = 0.004322
+    tp_floor = entry_price * (1.0 + maker_fee_rt + est_spread_pct + cfg["min_net_tp_pct"])
+    sl_price = entry_price * (1.0 - cfg["hard_sl_pct"])
+    return {**cfg, "tp_floor": round(tp_floor, 2), "sl_price": round(sl_price, 2)}

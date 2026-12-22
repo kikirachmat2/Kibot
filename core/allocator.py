@@ -24,6 +24,7 @@ def _normalize_weights(btc: float, eth: float) -> Tuple[float, float]:
 def get_target_weights() -> Tuple[float, float]:
     gate_candidates = [
         os.getenv("KIBOT_GATE_PATH"),
+        "/var/lib/lazarus-bus/zura-out/kibot_gate.json",
         "/home/ubuntu/zura-core/gates/kibot_gate.json",
         os.path.expanduser("~/Documents/Web Develop/Personal AI/gates/kibot_gate.json"),
     ]
@@ -86,4 +87,28 @@ def allocate(topup_amount_idr: float) -> Dict[str, float]:
     return {
         "BTC": round(btc_w * topup_amount_idr, 2),
         "ETH": round(eth_w * topup_amount_idr, 2),
+    }
+
+
+def get_altcoin_wave_sleeve_config(total_equity_idr: float = 0.0, gate_path: str = "/var/lib/lazarus-bus/zura-out/kibot_gate.json") -> dict:
+    """Read altcoin_wave_sleeve from Lazarus Bus kibot_gate.json with hard <500k IDR guard."""
+    import json
+    from pathlib import Path
+    p = Path(gate_path)
+    sleeve = {}
+    if p.exists():
+        try:
+            sleeve = json.loads(p.read_text(encoding="utf-8")).get("altcoin_wave_sleeve") or {}
+        except Exception:
+            sleeve = {}
+    enabled = bool(sleeve.get("enabled", False))
+    alloc_pct = min(0.25, max(0.15, float(sleeve.get("allocation_pct") or 0.20)))
+    max_pos = 1 if total_equity_idr < 500000.0 else int(sleeve.get("max_positions") or 1)
+    return {
+        "enabled": enabled,
+        "allocation_pct": alloc_pct,
+        "budget_idr": round(total_equity_idr * alloc_pct, 2) if enabled else 0.0,
+        "max_positions": max_pos,
+        "min_net_tp_pct": max(0.025, float(sleeve.get("min_net_tp_pct") or 0.025)),
+        "hard_sl_pct": float(sleeve.get("hard_sl_pct") or 0.03),
     }
