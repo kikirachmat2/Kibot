@@ -131,6 +131,64 @@ class KiBotV3Orchestrator:
             print(f"⚠️ Failed to restore balance snapshot from DB: {e}", flush=True)
         return {}
 
+    def _write_portfolio_live_bus(self, balances: Optional[Dict[str, float]] = None) -> None:
+        """Atomically write real-time KiBot portfolio state to Lazarus Bus."""
+        try:
+            import json as _bj, os as _bo, tempfile as _bt, time as _btm
+            _bus_dir = "/var/lib/lazarus-bus/kibot-out"
+            if not _bo.path.isdir(_bus_dir):
+                return
+            _pf = _bo.path.join(_bus_dir, "portfolio_live.json")
+            _prev = {}
+            if _bo.path.exists(_pf):
+                try:
+                    _prev = _bj.loads(open(_pf, encoding="utf-8").read())
+                except Exception:
+                    _prev = {}
+
+            bal = balances or getattr(self, "_last_balance_snapshot", None)
+            if not bal:
+                try:
+                    bal = {k.lower(): float(v) for k, v in self.portfolio.get_holdings().items()}
+                except Exception:
+                    bal = {}
+
+            cash_idr = float(bal.get("idr") or 0.0)
+            btc_qty = float(bal.get("btc") or 0.0)
+            eth_qty = float(bal.get("eth") or 0.0)
+
+            total_eq = 0.0
+            try:
+                held = [a.upper() for a, q in bal.items() if a.lower() != "idr" and float(q or 0) > 0]
+                prices = self.get_current_prices(held or ["BTC", "ETH"])
+                total_eq = float(self.portfolio.get_nav(prices) or 0.0)
+            except Exception:
+                total_eq = float(_prev.get("total_equity_idr") or 0.0)
+
+            open_orders = 0
+            try:
+                if hasattr(self.portfolio, "db") and hasattr(self.portfolio.db, "get_open_orders"):
+                    open_orders = len(self.portfolio.db.get_open_orders() or [])
+            except Exception:
+                open_orders = int(_prev.get("open_orders") or 0)
+
+            payload = {
+                "cash_idr": round(cash_idr, 2),
+                "btc_qty": round(btc_qty, 8),
+                "eth_qty": round(eth_qty, 8),
+                "total_equity_idr": round(total_eq, 2),
+                "detected_deposit_idr": float(_prev.get("detected_deposit_idr") or 100000.0),
+                "open_orders": open_orders,
+                "updated_at": _btm.time(),
+            }
+            _bfd, _btmp = _bt.mkstemp(dir=_bus_dir, prefix="port_", suffix=".tmp")
+            with open(_bfd, "w", encoding="utf-8") as _bf:
+                _bj.dump(payload, _bf, indent=2)
+            _bo.chmod(_btmp, 0o640)
+            _bo.replace(_btmp, _pf)
+        except Exception:
+            pass
+
     def _save_last_balance_snapshot(self, snapshot: Dict[str, float]):
         """Persists the latest balance snapshot into SQLite system_state."""
         try:
@@ -1244,20 +1302,7 @@ class KiBotV3Orchestrator:
         async with aiohttp.ClientSession() as session:
             while True:
                 # true_live_heartbeat_s28e
-                try:
-                    import json as _bj4, os as _bo4, tempfile as _bt4, time as _btm4
-                    _bus_dir4 = '/var/lib/lazarus-bus/kibot-out'
-                    if _bo4.path.isdir(_bus_dir4):
-                        _pf4 = _bo4.path.join(_bus_dir4, 'portfolio_live.json')
-                        _cur4 = _bj4.loads(open(_pf4, encoding='utf-8').read()) if _bo4.path.exists(_pf4) else {}
-                        _cur4['updated_at'] = _btm4.time()
-                        _bfd4, _btmp4 = _bt4.mkstemp(dir=_bus_dir4, prefix='port_', suffix='.tmp')
-                        with open(_bfd4, 'w', encoding='utf-8') as _bf4:
-                            _bj4.dump(_cur4, _bf4, indent=2)
-                        _bo4.chmod(_btmp4, 0o640)
-                        _bo4.replace(_btmp4, _pf4)
-                except Exception:
-                    pass
+                self._write_portfolio_live_bus()
                 try:
                     params = {"timeout": 20}
                     if offset:
@@ -1634,6 +1679,7 @@ class KiBotV3Orchestrator:
 
                 self._last_balance_snapshot = dict(current_bal)
                 self._save_last_balance_snapshot(self._last_balance_snapshot)
+                self._write_portfolio_live_bus(current_bal)
 
                 # Refresh Full-Indodax Market Knowledge Base every SCANNER_REFRESH_SEC (900s)
                 if getattr(self, "market_kb", None) is not None:
