@@ -14,8 +14,8 @@ Ref: [2] RFC 5905 (Network Time Protocol v4).
 import os
 import shutil
 import time
-from typing import Dict, Any, List, Optional
-from datetime import datetime, timezone, timedelta
+from typing import Dict, Any, Optional
+from datetime import datetime, timezone
 
 
 class SelfDiagnostics:

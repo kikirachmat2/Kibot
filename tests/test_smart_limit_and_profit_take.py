@@ -6,11 +6,10 @@ Unit Tests for KiBot V3:
 4. Interactive Telegram Commands (/smartdca, /profittake, /limits)
 """
 
-import time
 import asyncio
 import pytest
 from datetime import datetime, timezone, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 from storage.database import Database
 from core.portfolio import PortfolioTracker

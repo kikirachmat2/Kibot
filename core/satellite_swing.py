@@ -238,11 +238,11 @@ class SatelliteSwingManager:
             return {"status": "CARVEOUT_GATE_BLOCKED"}
 
         btc_val = btc_qty * btc_price
-        if (btc_val / total_equity_idr) <= 0.65:
+        if (btc_val / total_equity_idr) <= 0.45:
             return {"status": "BTC_NOT_OVERWEIGHT"}
 
         carve_idr = min(round(target_idr - current_sat_idr, 2), round(max_cap_idr - current_sat_idr, 2))
-        max_safe_btc_sell = max(0.0, btc_val - (total_equity_idr * 0.65))
+        max_safe_btc_sell = max(0.0, btc_val - (total_equity_idr * 0.45))
         carve_idr = min(carve_idr, max_safe_btc_sell)
         if carve_idr < min_trade:
             return {"status": "CARVEOUT_BELOW_MIN_TRADE", "carve_idr": round(carve_idr, 2)}

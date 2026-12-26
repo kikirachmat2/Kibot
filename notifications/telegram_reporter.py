@@ -9,7 +9,7 @@ Ref: [1] Telegram Bot API Specification (2026).
 """
 
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional
+from typing import Dict, List, Optional
 import aiohttp
 
 WIB = timezone(timedelta(hours=7))

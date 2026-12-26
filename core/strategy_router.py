@@ -6,8 +6,7 @@ Module: core.strategy_router
 import json
 import os
 from pathlib import Path
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from config.fees import IDR_BUY_FEES, IDR_SELL_FEES
 from config.settings import settings
@@ -16,6 +15,7 @@ from ingestion.indodax_client import IndodaxClient
 
 
 BUILTIN_SATELLITE_STRATEGIES = (
+    "RS_MOMENTUM_LEADER",
     "DIP_MEAN_REVERSION",
     "MOMENTUM_PULLBACK",
     "RANGE_GRID_HARVESTER",
@@ -155,11 +155,11 @@ class StrategyRouter:
         regime = self.classify_regime(fng_score, btc_24h_pct, breadth_up_pct, news_sentiment)
         btc_w, eth_w = get_regime_weights(regime, fng_score)
         if regime in ("EXTREME_FEAR", "BEARISH"):
-            base_order = ["CAPITULATION_SNIPER", "DIP_MEAN_REVERSION"]
+            base_order = ["RS_MOMENTUM_LEADER"]
         elif regime == "BULLISH_MOMENTUM":
-            base_order = ["MOMENTUM_PULLBACK", "DIP_MEAN_REVERSION"]
+            base_order = ["RS_MOMENTUM_LEADER", "MOMENTUM_PULLBACK"]
         else:
-            base_order = ["RANGE_GRID_HARVESTER", "DIP_MEAN_REVERSION"]
+            base_order = ["RS_MOMENTUM_LEADER", "MOMENTUM_PULLBACK"]
 
         scores = self.get_strategy_scores()
         # Append matching LIVE_ELIGIBLE sandbox strategies
@@ -247,6 +247,25 @@ class StrategyRouter:
         be_pct = 0.007
         be_days = 14
         buy_ttl_hours = 6
+
+        if strategy_name == "RS_MOMENTUM_LEADER":
+            if tier != "TIER1_BLUECHIP" and pair != "PAXG_IDR":
+                return None
+            min_vol = 500_000_000.0 if pair == "PAXG_IDR" else 2_000_000_000.0
+            if vol_idr < min_vol or spread > 0.35:
+                return None
+            rel_strength = chg24 - btc_24h_pct
+            if rel_strength < 1.5 or not (1.5 <= chg24 <= 15.0):
+                return None
+            limit_raw = bid_p if bid_p > 0 else last_p * 0.999
+            tp_pct, be_pct, be_days, buy_ttl_hours = 0.075, 0.012, 10, 6
+            score = round(65.0 + min(25.0, rel_strength * 2.0) + min(10.0, (0.35 - spread) * 20.0), 2)
+            return {
+                "pair": pair, "strategy": strategy_name, "score": score,
+                "limit_price": round(limit_raw / prec) * prec if prec > 0 else limit_raw,
+                "tp_pct": tp_pct, "be_pct": be_pct, "be_days": be_days,
+                "buy_ttl_hours": buy_ttl_hours, "spread_pct": spread, "vol_24h_idr": vol_idr,
+            }
 
         if strategy_name == "DIP_MEAN_REVERSION":
             if not (0 <= fng_score <= 72) or tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP"):

@@ -2,8 +2,6 @@
 Tests for KiBot V3 Storage Layer and Configuration.
 """
 
-import os
-import pytest
 from storage.database import Database
 from config.settings import Settings
 

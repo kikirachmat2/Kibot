@@ -3,8 +3,6 @@ Unit tests for WatchdogManager.
 """
 
 import os
-import time
-import pytest
 from cluster.watchdog import WatchdogManager
 
 

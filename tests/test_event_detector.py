@@ -2,8 +2,6 @@
 Unit tests for EventDetector.
 """
 
-import json
-import pytest
 from storage.database import Database
 from core.event_detector import EventDetector, AccountEvent
 

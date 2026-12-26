@@ -2,7 +2,6 @@
 Unit tests for PortfolioTracker.
 """
 
-import pytest
 from storage.database import Database
 from core.portfolio import PortfolioTracker
 

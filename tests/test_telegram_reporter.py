@@ -1,4 +1,3 @@
-import pytest
 from datetime import datetime, timezone, timedelta
 from notifications.telegram_reporter import TelegramReporter
 

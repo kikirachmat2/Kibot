@@ -4,7 +4,7 @@ import datetime
 import numpy as np
 import pandas as pd
 from dataclasses import dataclass
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict
 
 from config.fees import IDR_BUY_FEES, IDR_SELL_FEES
 

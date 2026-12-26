@@ -64,7 +64,7 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("SATELLITE_ENABLED", "true").lower() == "true"
     )
     SATELLITE_ALLOC_PCT: float = Field(
-        default_factory=lambda: min(0.20, max(0.10, float(os.getenv("SATELLITE_ALLOC_PCT", "0.16"))))
+        default_factory=lambda: min(0.50, max(0.10, float(os.getenv("SATELLITE_ALLOC_PCT", "0.45"))))
     )
     SATELLITE_MIN_TRADE_IDR: float = Field(
         default_factory=lambda: float(os.getenv("SATELLITE_MIN_TRADE_IDR", "15000.0"))
@@ -73,7 +73,7 @@ class Settings(BaseModel):
         default_factory=lambda: float(os.getenv("SATELLITE_MAX_TRADE_IDR", "500000.0"))
     )
     SATELLITE_MIN_SLEEVE_PCT: float = Field(default=0.10)
-    SATELLITE_MAX_EXPOSURE_PCT: float = Field(default=0.20)
+    SATELLITE_MAX_EXPOSURE_PCT: float = Field(default=0.50)
     SATELLITE_HARD_SL_PCT: float = Field(default=0.032)
     SATELLITE_DAILY_LOSS_LIMIT_PCT: float = Field(default=0.02)
     SATELLITE_MAX_CONSECUTIVE_LOSSES: int = Field(default=2)
@@ -90,7 +90,7 @@ class Settings(BaseModel):
     SATELLITE_BUY_TTL_HOURS: int = Field(default=6)
     SATELLITE_CORE_PROFIT_SPLIT: float = Field(default=0.50)
     SATELLITE_MIN_VOL_BILLIONS: float = Field(default=2.0)
-    SATELLITE_MAX_SPREAD_PCT: float = Field(default=0.30)
+    SATELLITE_MAX_SPREAD_PCT: float = Field(default=0.35)
     SATELLITE_ALLOWED_PAIRS: tuple = ("ETH_IDR", "SOL_IDR", "XRP_IDR", "BTC_IDR")
 
     # Profit-take reserve & full-Indodax scanner / sandbox settings
@@ -103,6 +103,7 @@ class Settings(BaseModel):
     SANDBOX_MAX_SPREAD_PCT: float = Field(default=0.30)
     SANDBOX_SHADOW_MIN_TRADES: int = Field(default=3)
     SATELLITE_STRATEGY_CONFIG: dict = Field(default_factory=lambda: {
+        "RS_MOMENTUM_LEADER": {"tp_pct": 0.075, "be_pct": 0.012, "be_days": 10, "buy_ttl_hours": 6},
         "DIP_MEAN_REVERSION": {"tp_pct": 0.045, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
         "MOMENTUM_PULLBACK": {"tp_pct": 0.055, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
         "RANGE_GRID_HARVESTER": {"tp_pct": 0.038, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
