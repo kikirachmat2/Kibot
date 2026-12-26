@@ -191,6 +191,12 @@ class StrategyRouter:
                 prev_rot = int(self.db.get_state("strategy_rotations_count", "0") or 0)
                 self.db.set_state("strategy_rotations_count", str(prev_rot + 1))
 
+        aq_champ = {}
+        try:
+            raw_aq = self.db.get_state("auto_quant_champion")
+            aq_champ = json.loads(raw_aq) if isinstance(raw_aq, str) and raw_aq else (raw_aq if isinstance(raw_aq, dict) else {})
+        except Exception:
+            aq_champ = {}
         return {
             "regime": regime,
             "core_target_weights": {"BTC": btc_w, "ETH": eth_w},
@@ -198,6 +204,8 @@ class StrategyRouter:
             "active_strategy": base_order[0],
             "kpi_demoted_rotation": rotated,
             "strategy_scores": scores,
+            "auto_quant_champion": aq_champ.get("champion", ""),
+            "auto_quant_live_target": aq_champ.get("live_target", ""),
         }
 
     def _score_coin_for_strategy(
@@ -233,6 +241,13 @@ class StrategyRouter:
 
         if gate_data is None:
             gate_data = self._read_gate_safe()
+        try:
+            raw_aq = self.db.get_state("auto_quant_champion")
+            aq_d = json.loads(raw_aq) if isinstance(raw_aq, str) and raw_aq else (raw_aq if isinstance(raw_aq, dict) else {})
+            if aq_d.get("live_target") == "IDR_CASH":
+                return None
+        except Exception:
+            pass
         if str(gate_data.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE":
             return None
         sym = str(coin.get("base_asset") or pair.split("_")[0]).upper()
