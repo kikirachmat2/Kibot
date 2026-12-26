@@ -112,7 +112,15 @@ def run_tournament() -> Dict[str, Any]:
         btc_ok = b["ema12"][i] > b["ema26"][i] and b["close"][i] > b["ema100"][i]
         eth_ok = e["ema12"][i] > e["ema26"][i] and e["close"][i] > e["ema100"][i]
         paxg_ok = "PAXGIDR" in data and data["PAXGIDR"]["close"][i] > data["PAXGIDR"]["ema50"][i]
-        target = "BTCIDR" if btc_ok else ("ETHIDR" if eth_ok else ("PAXGIDR" if paxg_ok else "CASH"))
+        raw_target = "BTCIDR" if btc_ok else ("ETHIDR" if eth_ok else ("PAXGIDR" if paxg_ok else "CASH"))
+        if i >= 2:
+            b_prev_ok = b["ema12"][i-1] > b["ema26"][i-1] and b["close"][i-1] > b["ema100"][i-1]
+            e_prev_ok = e["ema12"][i-1] > e["ema26"][i-1] and e["close"][i-1] > e["ema100"][i-1]
+            p_prev_ok = "PAXGIDR" in data and data["PAXGIDR"]["close"][i-1] > data["PAXGIDR"]["ema50"][i-1]
+            prev_raw = "BTCIDR" if b_prev_ok else ("ETHIDR" if e_prev_ok else ("PAXGIDR" if p_prev_ok else "CASH"))
+            target = raw_target if raw_target == prev_raw else cur_c
+        else:
+            target = raw_target
         if target != cur_c:
             if cur_c != "CASH":
                 tr_c.append(data[cur_c]["close"][i] / ep_c - 1.0 - FEE_RT)
@@ -174,6 +182,8 @@ def run_tournament() -> Dict[str, Any]:
         "bars_aligned": min_len,
         "champion": champ["strategy"],
         "live_target": champ["live_target"],
+        "cadence": "DAILY_0705_WIB_2D_CONFIRM",
+        "core_panic_sell_blocked_fng_lt": 25,
         "models": [m_c, m_a, m_d],
     }
 
