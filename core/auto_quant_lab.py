@@ -168,7 +168,34 @@ def run_tournament() -> Dict[str, Any]:
                 ep_d = data[cur_d]["close"][i]
     m_d = _metrics("DEFENSIVE_PAXG_CASH", eq_d, tr_d, _to_pair(cur_d))
 
-    candidates = [m_c, m_a]
+
+    # 4. C5_BluechipTrend_PAXG (Top-5 Bluechip 2-day confirmed trend + PAXG/Cash shield)
+    eq_c5, tr_c5, cur_c5, ep_c5 = [1.0], [], "CASH", 0.0
+    for i in range(1, min_len):
+        eq_c5.append(eq_c5[-1] if cur_c5 == "CASH" else eq_c5[-1] * (data[cur_c5]["close"][i] / data[cur_c5]["close"][i - 1]))
+        def _pick_c5(idx: int) -> str:
+            cands = []
+            if idx >= 60:
+                for s in RISK_SYMS:
+                    if s in data and data[s]["ema12"][idx] > data[s]["ema26"][idx] and data[s]["close"][idx] > data[s]["ema100"][idx]:
+                        cands.append((data[s]["close"][idx] / data[s]["close"][idx - 60] - 1.0, s))
+            cands.sort(reverse=True)
+            if cands:
+                return cands[0][1]
+            paxg_ok = "PAXGIDR" in data and data["PAXGIDR"]["close"][idx] > data["PAXGIDR"]["ema50"][idx]
+            return "PAXGIDR" if paxg_ok else "CASH"
+        raw_t = _pick_c5(i)
+        target = raw_t if (i < 2 or raw_t == _pick_c5(i - 1)) else cur_c5
+        if target != cur_c5:
+            if cur_c5 != "CASH":
+                tr_c5.append(data[cur_c5]["close"][i] / ep_c5 - 1.0 - FEE_RT)
+                eq_c5[-1] *= (1.0 - FEE_RT)
+            cur_c5 = target
+            if cur_c5 != "CASH":
+                ep_c5 = data[cur_c5]["close"][i]
+    m_c5 = _metrics("C5_BluechipTrend_PAXG", eq_c5, tr_c5, _to_pair(cur_c5))
+
+    candidates = [m_c, m_c5, m_a]
     eligible = [m for m in candidates if m["total_roi_pct"] > 0 and m["profit_factor"] >= 1.35 and m["recent_120d_roi_pct"] > -10.0]
     if eligible:
         eligible.sort(key=lambda m: m["total_roi_pct"] + m["recent_120d_roi_pct"] - abs(m["max_dd_pct"]), reverse=True)
@@ -184,7 +211,7 @@ def run_tournament() -> Dict[str, Any]:
         "live_target": champ["live_target"],
         "cadence": "DAILY_0705_WIB_2D_CONFIRM",
         "core_panic_sell_blocked_fng_lt": 25,
-        "models": [m_c, m_a, m_d],
+        "models": [m_c, m_c5, m_a, m_d],
     }
 
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
