@@ -274,15 +274,7 @@ class StrategyRouter:
                 return None
             limit_raw = bid_p if bid_p > 0 else last_p * 0.999
             tp_pct, be_pct, be_days, buy_ttl_hours = 0.075, 0.012, 10, 6
-            score = round(65.0 + min(25.0, rel_strength * 2.0) + min(10.0, (0.35 - spread) * 20.0), 2)
-            return {
-                "pair": pair, "strategy": strategy_name, "score": score,
-                "limit_price": round(limit_raw / prec) * prec if prec > 0 else limit_raw,
-                "tp_pct": tp_pct, "be_pct": be_pct, "be_days": be_days,
-                "buy_ttl_hours": buy_ttl_hours, "spread_pct": spread, "vol_24h_idr": vol_idr,
-            }
-
-        if strategy_name == "DIP_MEAN_REVERSION":
+        elif strategy_name == "DIP_MEAN_REVERSION":
             if not (0 <= fng_score <= 72) or tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP"):
                 return None
             if spread > 0.40 or range_24h > 35.0 or not (2.5 <= pullback <= 6.5) or rpos > 0.30 or not (-8.0 <= chg24 <= 1.0):

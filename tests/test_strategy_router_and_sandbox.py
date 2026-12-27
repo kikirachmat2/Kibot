@@ -30,11 +30,13 @@ def test_all_5_strategies_and_regime_weights(tmp_path):
         )
         conn.commit()
 
-    # Extreme Fear -> CAPITULATION_SNIPER on TIER1 BTC_IDR
+    # Extreme Fear -> RS_MOMENTUM_LEADER on ETH_IDR (+2.5% vs BTC -5.0% = +7.5% RS)
     c_fear = router.pick_best_entry(fng_score=18, btc_24h_pct=-5.0)
     assert c_fear is not None
-    assert c_fear["strategy_name"] == "CAPITULATION_SNIPER"
-    assert c_fear["pair"] == "BTC_IDR"
+    assert c_fear["strategy_name"] == "RS_MOMENTUM_LEADER"
+    assert c_fear["pair"] == "ETH_IDR"
+    assert c_fear["tp_price"] > c_fear["limit_price"] > 0
+    assert "asset" in c_fear
 
     # Bullish Momentum -> MOMENTUM_PULLBACK on ETH_IDR
     c_bull = router.pick_best_entry(fng_score=62, btc_24h_pct=2.5, breadth_up_pct=65.0)
