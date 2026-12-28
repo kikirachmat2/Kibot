@@ -103,13 +103,20 @@ def backtest_strategy(
             tp_p = entry_p * (1.0 + tp_pct)
             exit_p: Optional[float] = None
 
-            if bar["high"] >= tp_p:
-                exit_p = tp_p
-            elif prev_peak >= entry_p * (1.0 + trail_trig):
+            trail_stop: Optional[float] = None
+            hard_sl_pct = float(spec.get("hard_sl_pct") or 0.0)
+            hard_sl_p = entry_p * (1.0 - hard_sl_pct) if hard_sl_pct > 0 else None
+            if prev_peak >= entry_p * (1.0 + trail_trig):
                 floor_p = entry_p * (1.0 + trail_floor)
                 trail_stop = max(floor_p, prev_peak * 0.992)
-                if bar["low"] <= trail_stop:
-                    exit_p = trail_stop
+
+            # Conservative intrabar fill order: SL / trailing stop checked BEFORE TP
+            if hard_sl_p is not None and bar["low"] <= hard_sl_p:
+                exit_p = hard_sl_p
+            elif trail_stop is not None and bar["low"] <= trail_stop:
+                exit_p = trail_stop
+            elif bar["high"] >= tp_p:
+                exit_p = tp_p
             elif open_pos["bars"] >= be_bars and bar["high"] >= entry_p * (1.0 + maker_fee_rt + 0.002):
                 exit_p = entry_p * (1.0 + maker_fee_rt + 0.002)
 

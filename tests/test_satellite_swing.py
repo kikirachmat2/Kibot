@@ -20,9 +20,10 @@ def test_small_balance_dormant_under_30k(tmp_path):
     db = Database(str(tmp_path / "sat.db"))
     sat = SatelliteSwingHarvester(db, IndodaxClient(), MagicMock(), MagicMock(), settings, paper_mode=True)
     sat.allocate_from_topup(100_000.0)
-    assert sat.get_dry_powder_idr() == 45_000.0
+    # Aligned to 15% default satellite alloc ceiling (<= 20% hard ceiling), meets SATELLITE_MIN_TRADE_IDR=15,000
+    assert sat.get_dry_powder_idr() == 15_000.0
     slots, budget = sat.compute_slot_budget(100_000.0)
-    assert slots == 1 and budget == 45_000.0
+    assert slots == 1 and budget == 15_000.0
     assert sat.get_status_summary(100_000.0)["mode"] == "ACTIVE"
 
 
@@ -31,10 +32,10 @@ def test_scaling_unlocks_at_30k_and_reserves_idr(tmp_path):
     sat = SatelliteSwingHarvester(db, IndodaxClient(), MagicMock(), MagicMock(), settings, paper_mode=True)
     sat.allocate_from_topup(100_000.0)
     sat.allocate_from_topup(100_000.0)
-    assert sat.get_dry_powder_idr() == 90_000.0
-    assert sat.get_reserved_idr() == 90_000.0
+    assert sat.get_dry_powder_idr() == 30_000.0
+    assert sat.get_reserved_idr() == 30_000.0
     slots, budget = sat.compute_slot_budget(200_000.0)
-    assert slots == 1 and budget == 90_000.0
+    assert slots == 1 and budget == 30_000.0
 
 
 def test_score_candidates_rejects_high_fg_and_accepts_dip(tmp_path):

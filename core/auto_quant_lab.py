@@ -18,9 +18,16 @@ from typing import Any, Dict, List, Optional
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "kibot_v3.db"
+try:
+    from config.settings import settings as _settings
+    _default_db = getattr(_settings, "DB_PATH", "") or str(BASE_DIR / "kibot_v3.db")
+except Exception:
+    _default_db = str(BASE_DIR / "kibot_v3.db")
+DB_PATH = Path(os.getenv("KIBOT_DB_PATH") or os.getenv("DB_PATH") or _default_db)
 OUT_JSON = BASE_DIR / "data" / "auto_quant_champion.json"
 FEE_RT = 0.004322  # Maker-Maker round-trip (config/fees.py)
+SLIPPAGE_RT = float(os.getenv("QUANT_SLIPPAGE_RT", "0.002"))
+TOTAL_COST_RT = FEE_RT + SLIPPAGE_RT
 SYMS = ("BTCIDR", "ETHIDR", "SOLIDR", "XRPIDR", "BNBIDR", "PAXGIDR")
 RISK_SYMS = ("BTCIDR", "ETHIDR", "SOLIDR", "XRPIDR", "BNBIDR")
 
@@ -123,8 +130,8 @@ def run_tournament() -> Dict[str, Any]:
             target = raw_target
         if target != cur_c:
             if cur_c != "CASH":
-                tr_c.append(data[cur_c]["close"][i] / ep_c - 1.0 - FEE_RT)
-                eq_c[-1] *= (1.0 - FEE_RT)
+                tr_c.append(data[cur_c]["close"][i] / ep_c - 1.0 - TOTAL_COST_RT)
+                eq_c[-1] *= (1.0 - TOTAL_COST_RT)
             cur_c = target
             if cur_c != "CASH":
                 ep_c = data[cur_c]["close"][i]
@@ -146,8 +153,8 @@ def run_tournament() -> Dict[str, Any]:
             target = cands[0][1] if cands else ("PAXGIDR" if paxg_ok else "CASH")
             if target != cur_a:
                 if cur_a != "CASH":
-                    tr_a.append(data[cur_a]["close"][i] / ep_a - 1.0 - FEE_RT)
-                    eq_a[-1] *= (1.0 - FEE_RT)
+                    tr_a.append(data[cur_a]["close"][i] / ep_a - 1.0 - TOTAL_COST_RT)
+                    eq_a[-1] *= (1.0 - TOTAL_COST_RT)
                 cur_a = target
                 if cur_a != "CASH":
                     ep_a = data[cur_a]["close"][i]
@@ -161,8 +168,8 @@ def run_tournament() -> Dict[str, Any]:
         target = "PAXGIDR" if paxg_ok else "CASH"
         if target != cur_d:
             if cur_d != "CASH":
-                tr_d.append(data[cur_d]["close"][i] / ep_d - 1.0 - FEE_RT)
-                eq_d[-1] *= (1.0 - FEE_RT)
+                tr_d.append(data[cur_d]["close"][i] / ep_d - 1.0 - TOTAL_COST_RT)
+                eq_d[-1] *= (1.0 - TOTAL_COST_RT)
             cur_d = target
             if cur_d != "CASH":
                 ep_d = data[cur_d]["close"][i]
@@ -188,8 +195,8 @@ def run_tournament() -> Dict[str, Any]:
         target = raw_t if (i < 2 or raw_t == _pick_c5(i - 1)) else cur_c5
         if target != cur_c5:
             if cur_c5 != "CASH":
-                tr_c5.append(data[cur_c5]["close"][i] / ep_c5 - 1.0 - FEE_RT)
-                eq_c5[-1] *= (1.0 - FEE_RT)
+                tr_c5.append(data[cur_c5]["close"][i] / ep_c5 - 1.0 - TOTAL_COST_RT)
+                eq_c5[-1] *= (1.0 - TOTAL_COST_RT)
             cur_c5 = target
             if cur_c5 != "CASH":
                 ep_c5 = data[cur_c5]["close"][i]

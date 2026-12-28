@@ -40,3 +40,15 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
 - **Upgrade Next**:
   1. Enforce `snap_qty(..., quantity_increment)` + `api_res` actual fill prices inside `main.py` live LIMIT/fallback MARKET flows and refund reserved live cash on `EXPIRED_PRICE_SURGED`.
   2. Schedule `core/auto_quant_lab.py` daily at `07:05 WIB` using `settings.DB_PATH` (fixing hardcoded `BASE_DIR/kibot_v3.db`) with slippage/spread included in `FEE_RT`.
+
+## 2026-12-29 | Wave 2 | KiBot Order Precision, Fill Recording, Cash Refund & Quant Hygiene
+- **Files**: `main.py`, `config/settings.py`, `core/auto_quant_lab.py`, `core/backtester.py`, `core/walk_forward.py`, `infra/systemd/kibot-v3-core.service`, `tests/test_wave2_precision_and_quant.py`
+- **Root Cause & Logic Trace**:
+  1. Order paths used raw `round(amt / px, 8)` ignoring Indodax `quantity_increment`; `execute_smart_limit_dca`, TTL fallback BUY, and partial profit-take live SELL discarded `api_res` actual fills.
+  2. `EXPIRED_PRICE_SURGED` never refunded reserved IDR cash, and `EXPIRED_FAILED` gated cash refund behind `if self.paper_mode:`.
+  3. `config/settings.py` drifted `SATELLITE_ALLOC_PCT=0.45` and `SATELLITE_MAX_EXPOSURE_PCT=0.50` vs documented `0.15`/`0.20` hard ceiling.
+  4. `kpi_history` had 0 rows because `main.py:1752` never passed `save_history=True`; `main.py` lacked `line_buffering` + root `logging.basicConfig`.
+  5. `auto_quant_lab.py` hardcoded `DB_PATH` and omitted slippage; `backtester.py` checked TP before SL intrabar; `walk_forward.py` cherry-picked best of `is_results[:3]` on OOS (selection leakage).
+- **Fix/Change**: Enforced `IndodaxClient.snap_qty(..., quantity_increment)` and actual `api_res` fills across live order paths; refunded cash unconditionally on `EXPIRED_PRICE_SURGED`/`EXPIRED_FAILED`; aligned default risk caps to `0.15`/`0.20`; persisted `kpi_history` on boot + every 6h; added `line_buffering=True` + `logging.basicConfig`; wired `settings.DB_PATH` + `SLIPPAGE_RT=0.002`; checked SL/trail_stop before TP; evaluated only #1 IS champion on OOS.
+- **Verification Proof**: `py_compile`, full `pytest`, `scripts/check_secrets.py`, SG2 deploy & live `kibot-v3-core.service` + `auto_quant_lab.py` check.
+- **Next-Level Upgrade Proposal**: (1) Add exchange-side order fill reconciler checking Indodax `myTrades` on startup for any order placed during network blips; (2) Wire `auto_quant_champion.json` read-only telemetry into Zura's Lazarus Bus snapshot.

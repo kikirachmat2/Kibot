@@ -51,21 +51,10 @@ def walk_forward_optimize(
         is_results.append((score, spec, res))
 
     is_results.sort(key=lambda x: x[0], reverse=True)
-    top_candidates = is_results[:3]
-
-    best_oos: Optional[Dict[str, Any]] = None
-    best_spec = base_spec
-    best_is_res = top_candidates[0][2]
-    best_oos_score = -9999.0
-
-    for _, spec, is_res in top_candidates:
-        oos_res = backtest_strategy(oos_candles, spec)
-        oos_score = oos_res["net_roi_pct"] - 2.0 * oos_res["max_drawdown_pct"]
-        if oos_score > best_oos_score:
-            best_oos_score = oos_score
-            best_oos = oos_res
-            best_spec = spec
-            best_is_res = is_res
+    # Zero OOS selection leakage: evaluate ONLY the #1 in-sample champion on OOS.
+    _, best_spec, best_is_res = is_results[0]
+    oos_res = backtest_strategy(oos_candles, best_spec)
+    best_oos: Optional[Dict[str, Any]] = oos_res
 
     if best_oos is None:
         return {

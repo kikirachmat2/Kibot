@@ -14,11 +14,25 @@ Note: Bot is PURE BUY-ONLY. Sells and withdrawals are executed manually by Super
 import re
 from typing import Dict, Any, Optional, List
 import os
+import sys
 import time
 import json
+import logging
 import asyncio
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stdout,
+    )
 
 load_dotenv()
 
@@ -372,7 +386,15 @@ class KiBotV3Orchestrator:
                     continue
 
                 pair_name = f"{asset.lower()}_idr"
-                est_crypto_amount = round(target_idr / est_price, 8)
+                qty_inc = 1e-8
+                if not self.paper_mode:
+                    try:
+                        rules = await self.indodax_client.get_pair_rules()
+                        r = rules.get(pair_name.replace("_", "")) or rules.get(pair_name) or {}
+                        qty_inc = float(r.get("quantity_increment") or 1e-8)
+                    except Exception:
+                        qty_inc = 1e-8
+                est_crypto_amount = IndodaxClient.snap_qty(target_idr / est_price, qty_inc)
                 fee_idr = round(target_idr * buy_fee_pct, 2)
 
                 if self.paper_mode:
@@ -536,17 +558,19 @@ class KiBotV3Orchestrator:
 
                 pair_name = f"{asset.lower()}_idr"
                 prec = 1.0
+                qty_inc = 1e-8
                 if not self.paper_mode:
                     try:
                         rules = await self.indodax_client.get_pair_rules()
                         r = rules.get(pair_name.replace("_", "")) or rules.get(pair_name) or {}
                         prec = float(r.get("price_precision") or (1000.0 if asset in ("BTC", "ETH") else 1.0))
+                        qty_inc = float(r.get("quantity_increment") or 1e-8)
                     except Exception:
                         prec = 1000.0 if asset in ("BTC", "ETH") else 1.0
                 else:
                     prec = 1000.0 if asset in ("BTC", "ETH") else 1.0
                 limit_price = IndodaxClient.snap_price(est_price * (1.0 - discount_pct), prec, round_down=True)
-                est_crypto_amount = round(target_idr / limit_price, 8)
+                est_crypto_amount = IndodaxClient.snap_qty(target_idr / limit_price, qty_inc)
                 fee_idr = round(target_idr * maker_fee_pct, 2)
                 alpha_saved_idr = round(target_idr * ((IDR_BUY_FEES.taker_pct - IDR_BUY_FEES.maker_pct) / 100.0), 2)
 
@@ -585,21 +609,56 @@ class KiBotV3Orchestrator:
                             order_type="LIMIT"
                         )
                         order_id = str(api_res.get("orderId", f"INDODAX_{int(time.time()*1000)}"))
-                        self.portfolio.save_open_order(
-                            pair=pair_name,
-                            side="BUY",
-                            order_type="LIMIT",
-                            price=limit_price,
-                            amount=est_crypto_amount,
-                            amount_idr=target_idr,
-                            expires_at=expires_at,
-                            order_id=order_id,
-                            is_paper=False
-                        )
-                        actual_spent_idr += target_idr
-                        executed_summary.append(
-                            f"• {asset}: Rp {target_idr:,.0f} ({est_crypto_amount:.8f} @ Limit Rp {limit_price:,.0f} [-{discount_pct*100:.1f}%]) [LIVE ORDER ID: {order_id} | Maker Fee 0.11%]"
-                        )
+                        api_status = str(api_res.get("status") or "").upper()
+                        if api_status == "FILLED":
+                            _raw_p = float(api_res.get("price") or 0.0)
+                            _raw_q = float(api_res.get("executedQty") or api_res.get("executed_quantity") or api_res.get("quantity") or 0.0)
+                            _raw_f = float(api_res.get("fee") or 0.0)
+                            fill_p = _raw_p if _raw_p > 0 else limit_price
+                            fill_q = _raw_q if _raw_q > 0 else est_crypto_amount
+                            fill_f = _raw_f if _raw_f > 0 else fee_idr
+                            self.portfolio.save_open_order(
+                                pair=pair_name,
+                                side="BUY",
+                                order_type="LIMIT",
+                                price=fill_p,
+                                amount=fill_q,
+                                amount_idr=target_idr,
+                                expires_at=expires_at,
+                                order_id=order_id,
+                                is_paper=False
+                            )
+                            self.portfolio.record_trade(
+                                pair=pair_name,
+                                side="BUY",
+                                price=fill_p,
+                                amount=fill_q,
+                                fee=fill_f,
+                                fee_asset="IDR",
+                                is_paper=False,
+                                order_type="LIMIT",
+                            )
+                            self.portfolio.update_open_order_status(order_id, "FILLED")
+                            actual_spent_idr += target_idr
+                            executed_summary.append(
+                                f"• {asset}: Rp {target_idr:,.0f} ({fill_q:.8f} @ Rp {fill_p:,.0f}) [LIVE INSTANT FILL ID: {order_id}]"
+                            )
+                        else:
+                            self.portfolio.save_open_order(
+                                pair=pair_name,
+                                side="BUY",
+                                order_type="LIMIT",
+                                price=limit_price,
+                                amount=est_crypto_amount,
+                                amount_idr=target_idr,
+                                expires_at=expires_at,
+                                order_id=order_id,
+                                is_paper=False
+                            )
+                            actual_spent_idr += target_idr
+                            executed_summary.append(
+                                f"• {asset}: Rp {target_idr:,.0f} ({est_crypto_amount:.8f} @ Limit Rp {limit_price:,.0f} [-{discount_pct*100:.1f}%]) [LIVE ORDER ID: {order_id} | Maker Fee 0.11%]"
+                            )
                     except Exception as err:
                         error_msg = f"Gagal pasang limit order {asset}: {err}"
                         print(f"❌ {error_msg}", flush=True)
@@ -661,6 +720,7 @@ class KiBotV3Orchestrator:
                             except Exception as ce:
                                 print(f"⚠️ Cancel order error: {ce}", flush=True)
                         self.portfolio.update_open_order_status(order["id"], "EXPIRED_PRICE_SURGED")
+                        self.portfolio.deposit_cash(float(order["amount_idr"]), record_event=False)
                         expired_results.append({
                             "order_id": order["order_id"],
                             "asset": asset,
@@ -751,28 +811,40 @@ class KiBotV3Orchestrator:
                             })
                             continue
 
-                        fallback_qty = round(float(order["amount_idr"]) / mkt_price, 8) if mkt_price > 0 else float(order["amount"])
+                        qty_inc = 1e-8
                         try:
-                            await self.indodax_client.place_buy_order(
+                            rules = await self.indodax_client.get_pair_rules()
+                            r = rules.get(pair.replace("_", "")) or rules.get(pair) or {}
+                            qty_inc = float(r.get("quantity_increment") or 1e-8)
+                        except Exception:
+                            qty_inc = 1e-8
+                        fallback_qty = IndodaxClient.snap_qty(float(order["amount_idr"]) / mkt_price, qty_inc) if mkt_price > 0 else float(order["amount"])
+                        try:
+                            api_res = await self.indodax_client.place_buy_order(
                                 pair=pair,
                                 price=mkt_price,
                                 amount_asset=fallback_qty,
                                 order_type="MARKET"
-                            )
+                            ) or {}
+                            _raw_p = float(api_res.get("price") or 0.0)
+                            _raw_q = float(api_res.get("executedQty") or api_res.get("executed_quantity") or api_res.get("quantity") or 0.0)
+                            _raw_f = float(api_res.get("fee") or 0.0)
+                            fill_p = _raw_p if _raw_p > 0 else mkt_price
+                            fill_q = _raw_q if _raw_q > 0 else fallback_qty
+                            fill_f = _raw_f if _raw_f > 0 else round(order["amount_idr"] * (IDR_BUY_FEES.taker_pct / 100.0), 2)
                             self.portfolio.record_trade(
                                 pair=pair,
                                 side="BUY",
-                                price=mkt_price,
-                                amount=fallback_qty,
-                                fee=round(order["amount_idr"] * (IDR_BUY_FEES.taker_pct / 100.0), 2),
+                                price=fill_p,
+                                amount=fill_q,
+                                fee=fill_f,
                                 fee_asset="IDR",
                                 is_paper=False
                             )
                         except Exception as fe:
                             order_success = False
                             print(f"❌ Fallback market order failed: {fe}", flush=True)
-                            if self.paper_mode:
-                                self.portfolio.deposit_cash(float(order["amount_idr"]))
+                            self.portfolio.deposit_cash(float(order["amount_idr"]), record_event=False)
 
                     status = "EXPIRED_MARKET_FILLED" if order_success else "EXPIRED_FAILED"
                     self.portfolio.update_open_order_status(order["id"], status)
@@ -873,24 +945,48 @@ class KiBotV3Orchestrator:
                 check["reason"] = "Semua 4 kriteria terpenuhi!"
 
                 pair_name = f"{asset.lower()}_idr"
+                qty_inc = 1e-8
+                if not self.paper_mode:
+                    try:
+                        rules = await self.indodax_client.get_pair_rules()
+                        r = rules.get(pair_name.replace("_", "")) or rules.get(pair_name) or {}
+                        qty_inc = float(r.get("quantity_increment") or 1e-8)
+                    except Exception:
+                        qty_inc = 1e-8
+                sell_amount = IndodaxClient.snap_qty(sell_amount, qty_inc)
+                est_sell_idr = round(sell_amount * curr_price, 2)
                 sell_fee = round(est_sell_idr * (IDR_SELL_FEES.taker_pct / 100.0), 2)
 
                 self.event_detector.set_trade_happened(True)
                 try:
+                    actual_price = curr_price
+                    actual_amount = sell_amount
+                    actual_fee = sell_fee
                     if not self.paper_mode:
-                        await self.indodax_client.place_sell_order(
+                        api_res = await self.indodax_client.place_sell_order(
                             pair=pair_name,
                             price=curr_price,
                             amount_asset=sell_amount,
                             order_type="MARKET"
-                        )
+                        ) or {}
+                        _raw_p = float(api_res.get("price") or 0.0)
+                        _raw_q = float(api_res.get("executedQty") or api_res.get("executed_quantity") or api_res.get("quantity") or 0.0)
+                        _raw_f = float(api_res.get("fee") or 0.0)
+                        if _raw_p > 0:
+                            actual_price = _raw_p
+                        if _raw_q > 0:
+                            actual_amount = _raw_q
+                        if _raw_f > 0:
+                            actual_fee = _raw_f
+                        est_sell_idr = round(actual_amount * actual_price, 2)
+                        sell_fee = actual_fee
 
                     self.portfolio.record_trade(
                         pair=pair_name,
                         side="SELL",
-                        price=curr_price,
-                        amount=sell_amount,
-                        fee=sell_fee,
+                        price=actual_price,
+                        amount=actual_amount,
+                        fee=actual_fee,
                         fee_asset="IDR",
                         is_paper=self.paper_mode
                     )
@@ -1745,19 +1841,25 @@ class KiBotV3Orchestrator:
                 self.consecutive_poll_failures = 0
                 self.first_poll_failure_ts = None
 
-                # Persist KiBot KPI Snapshot
+                # Persist KiBot KPI Snapshot (write kpi_history row on boot and every 6h)
                 if getattr(self, "kpi_tracker", None) is not None:
                     try:
+                        now_kpi = time.time()
+                        last_hist_ts = float(getattr(self, "_last_kpi_hist_ts", 0.0) or 0.0)
+                        should_save_hist = (now_kpi - last_hist_ts) >= 21600.0
                         prices_kpi = self.get_current_prices(["BTC", "ETH", "USDT"])
                         self.kpi_tracker.compute_and_save(
                             prices=prices_kpi,
                             fng_score=self.fetch_fear_and_greed_score(),
                             last_poll_ts=self.last_poll_ts,
                             consecutive_poll_failures=self.consecutive_poll_failures,
-                            uptime_sec=time.time() - self.start_time,
+                            uptime_sec=now_kpi - self.start_time,
                             is_paper=self.paper_mode,
                             balances=dict(self._last_balance_snapshot),
+                            save_history=should_save_hist,
                         )
+                        if should_save_hist:
+                            self._last_kpi_hist_ts = now_kpi
                     except Exception as kpi_err:
                         print(f"⚠️ KPI snapshot warning: {kpi_err}", flush=True)
             except Exception as e:
