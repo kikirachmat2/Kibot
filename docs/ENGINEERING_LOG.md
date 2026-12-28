@@ -22,3 +22,12 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
 - **Upgrade Next**:
   1. Add a single automated `scripts/verify_kibot_release.sh` chaining `py_compile` + `check_secrets.py` + `pytest -q` + chaos invariant smoke check so every deploy runs an identical deterministic gate.
   2. Add post-restart canary check asserting `portfolio_live.json` timestamp advances and total equity delta stays within sanity bounds after restart.
+
+## 2026-12-28 | `rules-v2` | Mac-Clean, Zero-HITL Risk Rails & Mechanical Stop-Hook Pytest
+- **Files**: `AGENTS.md`, `docs/ENGINEERING_LOG.md` (paired with upgraded global `pre_tool_guard.py` and `stop_verify_gate.py`)
+- **Financial & Logic Trace**: Strengthened mechanical guardrails so local `main.py --live` is blocked on Mac, `.py` edits trigger `PYTHONPATH=. python3 -m pytest -q` in `Stop` hook, and autonomous capital decisions stay bounded by deterministic code invariants with zero human wait.
+- **Fix / Change**: Added Autonomy, Self-Healing & Mac-Clean Execution section to `AGENTS.md` (explicitly noting cleanup of test-mutated `data/indodax_coin_knowledge.json`).
+- **Verification**: `py_compile`, full `pytest -q` (65/65), `scripts/check_secrets.py`, hook tests clean; pushed to `origin/main` and synced to SG2.
+- **Upgrade Next**:
+  1. Make `tests/test_market_knowledge.py` use `tmp_path` instead of mutating tracked `data/indodax_coin_knowledge.json`.
+  2. Add automated post-restart equity & `portfolio_live.json` monotonicity check with automatic revert on failure.

@@ -45,5 +45,10 @@ Never skip ANY step for code or config edits:
 - **Instant Rollback Rule**: If ANY live anomaly appears after deploy, immediately revert to previous known-good SHA, restart `kibot-v3-core.service`, verify stability, then diagnose root cause before re-deploying.
 - **Docs/Rules-only changes**: Commit + push to `origin/main` and sync git without restarting the live trading daemon.
 
-## 5. Mandatory Engineering Log & Upgrade Thinking
+## 5. Autonomy, Self-Healing & Mac-Clean Execution
+- **Zero-HITL Capital Loop**: Operate fully autonomously inside hard deterministic math/risk rails (never wait for human clicks; auto-pause/de-risk on drawdown, API, or reconciler anomalies).
+- **Self-Healing Reconciler & Watchdog**: Every fix adds deterministic detection + auto-recovery (balance reconciliation, bus freshness watchdog `<300s`, idempotent retry/backoff, regression test).
+- **Mac = Code-Only**: Author, `py_compile`, run `PYTHONPATH=. python3 -m pytest -q` (and restore `data/indodax_coin_knowledge.json` if mutated by tests), then commit/push. Execute `--live` trading strictly on `SG2 Executor` (`kibot-v3-core.service`); `Stop` hook auto-runs `pytest` on `.py` edits.
+
+## 6. Mandatory Engineering Log & Upgrade Thinking
 - Append every non-trivial change to `docs/ENGINEERING_LOG.md` with exact financial logic trace, verification evidence (`pytest` count, secret scan, live bus freshness), and 1–2 concrete Next-Level Upgrade proposals.
