@@ -182,12 +182,14 @@ class KiBotV3Orchestrator:
                 "updated_at": _btm.time(),
             }
             _bfd, _btmp = _bt.mkstemp(dir=_bus_dir, prefix="port_", suffix=".tmp")
-            with open(_bfd, "w", encoding="utf-8") as _bf:
+            with _bo.fdopen(_bfd, "w", encoding="utf-8") as _bf:
                 _bj.dump(payload, _bf, indent=2)
-            _bo.chmod(_btmp, 0o640)
+                _bf.flush()
+                _bo.fsync(_bf.fileno())
+            _bo.chmod(_btmp, 0o644)
             _bo.replace(_btmp, _pf)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"⚠️ component=kibot_main action=write_portfolio_live_bus error={exc!r} next_auto_action=retry_next_poll", flush=True)
 
     def _save_last_balance_snapshot(self, snapshot: Dict[str, float]):
         """Persists the latest balance snapshot into SQLite system_state."""
@@ -811,6 +813,15 @@ class KiBotV3Orchestrator:
         - Lock 4: Cooldown of 14 days since last profit taking event
         Action: Sells 15% of holding to bank profits into dry powder IDR cash!
         """
+        from intelligence.zura_gatekeeper import check_kibot_gate
+        gate_res = check_kibot_gate()
+        if not gate_res.get("allowed"):
+            return {
+                "evaluated": [],
+                "executed_sells": [],
+                "skipped_reason": f"GATE_BLOCKED:{gate_res.get('reason_code', 'UNKNOWN')}",
+            }
+
         fg_score = fear_greed_score if fear_greed_score is not None else self.fetch_fear_and_greed_score()
         prices = self.get_current_prices(["BTC", "ETH"])
         pnl_data = self.portfolio.calculate_floating_pnl(prices)
@@ -1501,12 +1512,14 @@ class KiBotV3Orchestrator:
                                 _cur3 = _bj3.loads(open(_pf3, encoding='utf-8').read()) if _bo3.path.exists(_pf3) else {}
                                 _cur3['updated_at'] = _btm3.time()
                                 _bfd3, _btmp3 = _bt3.mkstemp(dir=_bus_dir3, prefix='port_', suffix='.tmp')
-                                with open(_bfd3, 'w', encoding='utf-8') as _bf3:
+                                with _bo3.fdopen(_bfd3, 'w', encoding='utf-8') as _bf3:
                                     _bj3.dump(_cur3, _bf3, indent=2)
-                                _bo3.chmod(_btmp3, 0o640)
+                                    _bf3.flush()
+                                    _bo3.fsync(_bf3.fileno())
+                                _bo3.chmod(_btmp3, 0o644)
                                 _bo3.replace(_btmp3, _pf3)
-                        except Exception:
-                            pass
+                        except Exception as exc3:
+                            print(f"⚠️ component=kibot_main action=touch_portfolio_live_bus error={exc3!r} next_auto_action=retry_next_poll", flush=True)
                         await asyncio.sleep(180)
                         continue
                     current_bal = await self.indodax_client.get_balance()
@@ -1592,8 +1605,10 @@ class KiBotV3Orchestrator:
 
                 import html as _html
                 # Autonomous Idle-Cash Deployment (when free IDR >= MIN_TOPUP_IDR, 6h cooldown, F&G < 70)
+                _detailed_bal_sat = {}
                 if not self.paper_mode:
                     detailed_bal = await self.indodax_client.get_detailed_balance()
+                    _detailed_bal_sat = detailed_bal
                     free_idr = float((detailed_bal.get("idr") or {}).get("free", 0.0) or 0.0)
                     sat_reserved = self.satellite.get_reserved_idr() if hasattr(self, "satellite") else 0.0
                     fg_now = self.fetch_fear_and_greed_score()
@@ -1624,6 +1639,7 @@ class KiBotV3Orchestrator:
                         res = await self._execute_topup_deployment(deploy_amt)
                         if res["success"]:
                             current_bal = await self.indodax_client.get_balance()
+                            _detailed_bal_sat = await self.indodax_client.get_detailed_balance()
                             reply_lines = [
                                 "🤖 <b>AUTO IDLE-CASH DEPLOYMENT (LIVE)</b>",
                                 f"• Dana Idle Terpakai: Rp {deploy_amt:,.0f}",
@@ -1648,6 +1664,7 @@ class KiBotV3Orchestrator:
                         pt = await self.evaluate_and_execute_partial_profit_take()
                         if pt.get("executed_sells"):
                             current_bal = await self.indodax_client.get_balance()
+                            _detailed_bal_sat = await self.indodax_client.get_detailed_balance()
                             lines = ["💰 <b>AUTO PROFIT-TAKE (LIVE)</b>"]
                             for s in pt["executed_sells"]:
                                 if isinstance(s, dict):
@@ -1673,8 +1690,8 @@ class KiBotV3Orchestrator:
                         print(f"⚠️ read_zura_gate warning: {gerr}", flush=True)
                     if not self.paper_mode and hasattr(self.satellite, "ensure_trading_sleeve_funded"):
                         try:
-                            _free_idr_s = float((current_bal.get("idr") if isinstance(current_bal.get("idr"), (int, float)) else (current_bal.get("idr") or {}).get("free", 0.0)) or 0.0)
-                            _btc_q_s = float((current_bal.get("btc") if isinstance(current_bal.get("btc"), (int, float)) else (current_bal.get("btc") or {}).get("free", 0.0)) or 0.0)
+                            _free_idr_s = float(((_detailed_bal_sat.get("idr") or {}).get("free", 0.0)) if _detailed_bal_sat else 0.0)
+                            _btc_q_s = float(((_detailed_bal_sat.get("btc") or {}).get("free", 0.0)) if _detailed_bal_sat else 0.0)
                             _sat_res = self.satellite.get_reserved_idr()
                             _cf_res = await self.satellite.ensure_trading_sleeve_funded(
                                 total_equity_idr=total_eq_sat,

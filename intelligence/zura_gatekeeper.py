@@ -84,16 +84,17 @@ def read_zura_gate() -> Dict[str, Any]:
 
 
 def is_system_paused() -> bool:
-    # bus_gate_fastpath_s28b
+    """Fail-closed pause check: inspects Lazarus Bus gate, legacy gate, Zura DB, and adaptive config."""
+    import logging
+    logger = logging.getLogger("ZuraGatekeeper")
     try:
-        import json as _jg
-        from pathlib import Path as _Pg
-        _bg = _Pg("/var/lib/lazarus-bus/zura-out/kibot_gate.json")
-        if _bg.exists():
-            return bool(_jg.loads(_bg.read_text(encoding="utf-8")).get("system_paused", False))
-    except Exception:
-        pass
-    return False
+        return bool(_legacy_is_system_paused())
+    except Exception as exc:
+        logger.warning(
+            "component=zura_gatekeeper action=is_system_paused error=%r next_auto_action=fail_closed_pause",
+            exc,
+        )
+        return True
 
 def _legacy_is_system_paused() -> bool:
     verified_clean = False

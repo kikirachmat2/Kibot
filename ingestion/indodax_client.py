@@ -9,15 +9,19 @@ References:
 [3] Binance Academy (2026). "API Key Security: Least Privilege, Read-Only / Trade-Only Scopes."
 """
 
-import os
-import json
-import hmac
+import asyncio
 import hashlib
+import hmac
+import json
+import logging
+import os
 import time
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from urllib.parse import urlencode
 from typing import Dict, Any, Optional
 import aiohttp
+
+logger = logging.getLogger("IndodaxClient")
 
 
 class IndodaxClient:
@@ -63,6 +67,83 @@ class IndodaxClient:
         ).hexdigest()
         return signature
 
+    async def _request_v2(
+        self,
+        method: str,
+        path: str,
+        base_params: Dict[str, Any],
+        error_prefix: str = "Indodax API error",
+        max_retries: int = 2,
+    ) -> Dict[str, Any]:
+        """Signed Trade API v2 request with recvWindow=15000 and safe bounded retry.
+
+        Retries fresh timestamp+HMAC on -1021 (invalid timestamp) or 429 for all methods,
+        and on 5xx/ClientError/Timeout ONLY for idempotent GET requests (never blind-retrying orders).
+        """
+        if not self.api_key or not self.api_secret:
+            raise ValueError("API credentials missing for private endpoint")
+
+        method_u = method.upper()
+        is_get = method_u == "GET"
+        backoffs = (0.5, 1.5)
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(max_retries + 1):
+            params = dict(base_params)
+            params["timestamp"] = int(time.time() * 1000)
+            params["recvWindow"] = 15000
+            encoded = urlencode(params)
+            headers = {
+                "X-APIKEY": self.api_key,
+                "Sign": self._sign_payload_v2(params),
+            }
+            if method_u == "POST":
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                url = f"{self.PRIVATE_V2_BASE_URL}{path}"
+                req_kwargs = {"data": encoded, "headers": headers}
+            else:
+                url = f"{self.PRIVATE_V2_BASE_URL}{path}?{encoded}"
+                req_kwargs = {"headers": headers}
+
+            try:
+                session = await self._get_session()
+                req_fn = getattr(session, method_u.lower())
+                async with req_fn(url, **req_kwargs) as resp:
+                    if resp.status == 200:
+                        if method_u == "GET" and path == "/api/v2/order":
+                            text = await resp.text()
+                            return json.loads(text) if text else {}
+                        return await resp.json()
+                    text = await resp.text()
+                    is_ts_err = (resp.status == 400 and ("-1021" in text or "Invalid timestamp" in text))
+                    is_429 = resp.status == 429
+                    is_5xx = resp.status in (500, 502, 503, 504)
+                    retryable = is_ts_err or is_429 or (is_get and is_5xx)
+                    err = RuntimeError(f"{error_prefix} (HTTP {resp.status}): {text}")
+                    if retryable and attempt < max_retries:
+                        delay = backoffs[min(attempt, len(backoffs) - 1)]
+                        logger.warning(
+                            "component=indodax_client action=%s_%s status=%s attempt=%d/%d error=%r next_auto_action=retry_in_%.1fs",
+                            method_u, path, resp.status, attempt + 1, max_retries + 1, text[:120], delay,
+                        )
+                        await asyncio.sleep(delay)
+                        last_exc = err
+                        continue
+                    raise err
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if is_get and attempt < max_retries:
+                    delay = backoffs[min(attempt, len(backoffs) - 1)]
+                    logger.warning(
+                        "component=indodax_client action=%s_%s attempt=%d/%d error=%r next_auto_action=retry_in_%.1fs",
+                        method_u, path, attempt + 1, max_retries + 1, exc, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    last_exc = exc
+                    continue
+                raise
+
+        raise last_exc or RuntimeError(f"{error_prefix}: exhausted retries")
+
     async def get_ticker(self, pair: str) -> Dict[str, Any]:
         """
         Fetch public ticker for a pair (e.g. 'btc_idr').
@@ -84,33 +165,20 @@ class IndodaxClient:
         if not self.api_key or not self.api_secret:
             raise ValueError("API credentials missing for private endpoint get_balance")
 
-        params = {
-            "timestamp": int(time.time() * 1000),
-            "recvWindow": 5000,
-            "omitZeroBalances": "false"
-        }
-        query_str = urlencode(params)
-        signature = self._sign_payload_v2(params)
-        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/account?{query_str}"
-        headers = {
-            "X-APIKEY": self.api_key,
-            "Sign": signature,
-        }
-
-        session = await self._get_session()
-        async with session.get(url, headers=headers) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise RuntimeError(f"Indodax API error (HTTP {resp.status}): {text}")
-            res = await resp.json()
-            raw_balances = res.get("balances", [])
-            balances = {}
-            for item in raw_balances:
-                asset = item.get("asset", "").lower()
-                free_amt = float(item.get("free", 0.0) or 0.0)
-                locked_amt = float(item.get("locked", 0.0) or 0.0)
-                balances[asset] = free_amt + locked_amt
-            return balances
+        res = await self._request_v2(
+            "GET",
+            "/api/v2/account",
+            {"omitZeroBalances": "false"},
+            error_prefix="Indodax API error",
+        )
+        raw_balances = res.get("balances", [])
+        balances = {}
+        for item in raw_balances:
+            asset = item.get("asset", "").lower()
+            free_amt = float(item.get("free", 0.0) or 0.0)
+            locked_amt = float(item.get("locked", 0.0) or 0.0)
+            balances[asset] = free_amt + locked_amt
+        return balances
 
     @staticmethod
     def snap_price(price: float, precision: float = 1.0, round_down: bool = True) -> float:
@@ -137,48 +205,40 @@ class IndodaxClient:
         """Returns {asset: {'free': float, 'locked': float, 'total': float}}."""
         if not self.api_key or not self.api_secret:
             raise ValueError("Missing Indodax API credentials.")
-        timestamp = int(time.time() * 1000)
-        params = {"timestamp": timestamp, "recvWindow": 5000}
-        query_string = urlencode(params)
-        signature = self._sign_payload_v2(params)
-        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/account?{query_string}"
-        headers = {"X-APIKEY": self.api_key, "Sign": signature}
-        session = await self._get_session()
-        async with session.get(url, headers=headers) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise RuntimeError(f"Indodax API error (HTTP {resp.status}): {text}")
-            res = await resp.json()
-            out: Dict[str, Dict[str, float]] = {}
-            for item in res.get("balances", []):
-                asset = item.get("asset", "").lower()
-                f = float(item.get("free", 0.0) or 0.0)
-                l = float(item.get("locked", 0.0) or 0.0)
-                out[asset] = {"free": f, "locked": l, "total": f + l}
-            return out
+        res = await self._request_v2(
+            "GET",
+            "/api/v2/account",
+            {},
+            error_prefix="Indodax API error",
+        )
+        out: Dict[str, Dict[str, float]] = {}
+        for item in res.get("balances", []):
+            asset = item.get("asset", "").lower()
+            f = float(item.get("free", 0.0) or 0.0)
+            l = float(item.get("locked", 0.0) or 0.0)
+            out[asset] = {"free": f, "locked": l, "total": f + l}
+        return out
 
     async def get_order_status(self, pair: str, order_id: str) -> Dict[str, Any]:
         """Queries GET /api/v2/order for exact fill/status verification."""
         if not self.api_key or not self.api_secret:
             raise ValueError("Missing Indodax API credentials.")
         symbol = pair.lower().replace("_", "")
-        timestamp = int(time.time() * 1000)
-        params = {"symbol": symbol, "orderId": str(order_id), "timestamp": timestamp, "recvWindow": 5000}
-        query_string = urlencode(params)
-        signature = self._sign_payload_v2(params)
-        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/order?{query_string}"
-        headers = {"X-APIKEY": self.api_key, "Sign": signature}
-        session = await self._get_session()
-        async with session.get(url, headers=headers) as resp:
-            text = await resp.text()
-            if resp.status != 200:
-                raise RuntimeError(f"Indodax get_order error (HTTP {resp.status}): {text}")
-            return json.loads(text)
+        return await self._request_v2(
+            "GET",
+            "/api/v2/order",
+            {"symbol": symbol, "orderId": str(order_id)},
+            error_prefix="Indodax get_order error",
+        )
 
     async def get_summaries(self) -> Dict[str, Any]:
         session = await self._get_session()
         async with session.get(f"{self.PUBLIC_BASE_URL}/summaries") as resp:
             if resp.status != 200:
+                logger.warning(
+                    "component=indodax_client action=get_summaries status=%s next_auto_action=return_empty_dict",
+                    resp.status,
+                )
                 return {}
             return await resp.json()
 
@@ -288,8 +348,6 @@ class IndodaxClient:
             "symbol": pair_clean,
             "side": "BUY",
             "type": otype,
-            "timestamp": int(time.time() * 1000),
-            "recvWindow": 5000,
         }
         if otype == "MARKET":
             params["quoteOrderQty"] = self._fmt_price(price * amount_asset)
@@ -298,21 +356,12 @@ class IndodaxClient:
             if otype == "LIMIT":
                 params["price"] = self._fmt_price(price)
 
-        body_str = urlencode(params)
-        signature = self._sign_payload_v2(params)
-        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/order"
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-APIKEY": self.api_key,
-            "Sign": signature,
-        }
-
-        session = await self._get_session()
-        async with session.post(url, data=body_str, headers=headers) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise RuntimeError(f"Buy order placement failed (HTTP {resp.status}): {text}")
-            return await resp.json()
+        return await self._request_v2(
+            "POST",
+            "/api/v2/order",
+            params,
+            error_prefix="Buy order placement failed",
+        )
 
     async def place_sell_order(
         self,
@@ -334,27 +383,16 @@ class IndodaxClient:
             "side": "SELL",
             "type": order_type.upper(),
             "quantity": self._fmt_qty(amount_asset),
-            "timestamp": int(time.time() * 1000),
-            "recvWindow": 5000,
         }
         if order_type.upper() == "LIMIT":
             params["price"] = self._fmt_price(price)
 
-        body_str = urlencode(params)
-        signature = self._sign_payload_v2(params)
-        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/order"
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-APIKEY": self.api_key,
-            "Sign": signature,
-        }
-
-        session = await self._get_session()
-        async with session.post(url, data=body_str, headers=headers) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise RuntimeError(f"Sell order placement failed (HTTP {resp.status}): {text}")
-            return await resp.json()
+        return await self._request_v2(
+            "POST",
+            "/api/v2/order",
+            params,
+            error_prefix="Sell order placement failed",
+        )
 
     async def cancel_order(self, pair: str, order_id: str) -> Dict[str, Any]:
         """Cancel an open limit order via Trade API 2.0 DELETE /api/v2/order."""
@@ -362,23 +400,9 @@ class IndodaxClient:
             raise ValueError("API credentials missing for order cancellation")
 
         pair_clean = pair.lower().replace("_", "")
-        params = {
-            "symbol": pair_clean,
-            "orderId": str(order_id),
-            "timestamp": int(time.time() * 1000),
-            "recvWindow": 5000,
-        }
-        query_str = urlencode(params)
-        signature = self._sign_payload_v2(params)
-        url = f"{self.PRIVATE_V2_BASE_URL}/api/v2/order?{query_str}"
-        headers = {
-            "X-APIKEY": self.api_key,
-            "Sign": signature,
-        }
-
-        session = await self._get_session()
-        async with session.delete(url, headers=headers) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise RuntimeError(f"Cancel order failed (HTTP {resp.status}): {text}")
-            return await resp.json()
+        return await self._request_v2(
+            "DELETE",
+            "/api/v2/order",
+            {"symbol": pair_clean, "orderId": str(order_id)},
+            error_prefix="Cancel order failed",
+        )

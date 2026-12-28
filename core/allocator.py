@@ -1,5 +1,6 @@
 """Module: core.allocator — Dynamic target buy allocation from env / Zura."""
 import json
+import math
 import os
 from pathlib import Path
 from typing import Dict, Tuple
@@ -12,11 +13,13 @@ except ImportError:
 
 
 def _normalize_weights(btc: float, eth: float) -> Tuple[float, float]:
+    if not (math.isfinite(btc) and math.isfinite(eth)):
+        return 0.70, 0.30
     if btc > 1.0 or eth > 1.0:
         btc /= 100.0
         eth /= 100.0
     total = btc + eth
-    if btc < 0 or eth < 0 or total <= 0:
+    if not math.isfinite(total) or btc < 0 or eth < 0 or total <= 0:
         return 0.70, 0.30
     return round(btc / total, 4), round(eth / total, 4)
 
@@ -81,7 +84,7 @@ def get_regime_weights(regime: str, fng_score: int = None) -> Tuple[float, float
 
 
 def allocate(topup_amount_idr: float) -> Dict[str, float]:
-    if topup_amount_idr <= 0:
+    if not isinstance(topup_amount_idr, (int, float)) or not math.isfinite(topup_amount_idr) or topup_amount_idr <= 0:
         return {"BTC": 0.0, "ETH": 0.0}
     btc_w, eth_w = get_target_weights()
     return {

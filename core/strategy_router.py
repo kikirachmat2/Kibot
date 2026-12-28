@@ -483,17 +483,8 @@ class StrategyRouter:
         return {"accepted": status == "SHADOW_TRIAL", "status": status, "reason": reason_str}
 
     def _read_gate_safe(self) -> Dict[str, Any]:
-        for gp in (
-            os.getenv("KIBOT_GATE_PATH"),
-            "/home/ubuntu/zura-core/gates/kibot_gate.json",
-            os.path.expanduser("~/Documents/Web Develop/Personal AI/gates/kibot_gate.json"),
-        ):
-            if gp and os.path.exists(gp):
-                try:
-                    return json.loads(Path(gp).read_text(encoding="utf-8"))
-                except Exception:
-                    return {}
-        return {}
+        from intelligence.zura_gatekeeper import read_zura_gate
+        return read_zura_gate()
 
     def sync_proposals_from_gate(self) -> int:
         count = 0

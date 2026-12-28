@@ -34,7 +34,7 @@ def test_full_universe_scan_tiering_and_cooldown(tmp_path):
             }
         )
 
-        stats = await kb.refresh_full_universe(client)
+        stats = await kb.refresh_full_universe(client, output_path=tmp_path / "indodax_coin_knowledge.json")
         assert stats["coins_scanned_count"] == 5
         assert stats["tier_counts"]["TIER1_BLUECHIP"] == 1  # BTC
         assert stats["tier_counts"]["TIER2_LIQUID_MIDCAP"] == 1  # SOL

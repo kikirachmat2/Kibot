@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 STABLECOIN_ASSETS = {
     "USDT", "USDC", "IDRT", "DAI", "BUSD", "FDUSD",
-    "TUSD", "USDE", "EURT", "XAUT", "PAXG",
+    "TUSD", "USDE", "EURT", "XAUT",
 }
 
 
@@ -82,6 +82,7 @@ class MarketKnowledgeBase:
         self,
         indodax_client,
         gate_intel: Optional[Dict[str, Any]] = None,
+        output_path: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Scans all Indodax IDR pairs, persists to indodax_coin_knowledge, and writes summary JSON."""
         pair_rules = await indodax_client.get_pair_rules()
@@ -274,11 +275,22 @@ class MarketKnowledgeBase:
         }
         self.db.set_state("indodax_universe_stats", json.dumps(stats))
         try:
-            out_path = Path("data/indodax_coin_knowledge.json")
+            import os
+            import tempfile
+            out_path = Path(output_path) if output_path is not None else Path("data/indodax_coin_knowledge.json")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+            fd, tmp_p = tempfile.mkstemp(dir=str(out_path.parent), prefix="mk_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(stats, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_p, out_path)
+        except Exception as exc:
+            import logging
+            logging.getLogger("MarketKnowledgeBase").warning(
+                "component=market_knowledge action=write_summary error=%r next_auto_action=continue_with_db_state",
+                exc,
+            )
         return stats
 
     def record_trade_outcome(self, pair: str, net_profit_idr: float, net_roi_pct: float) -> None:

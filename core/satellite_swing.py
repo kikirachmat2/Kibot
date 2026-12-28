@@ -649,6 +649,17 @@ class SatelliteSwingManager:
                                     cd_h = float(getattr(self.settings, "SATELLITE_LOSS_COOLDOWN_HOURS", 12))
                                     self._set_float_state("sat_loss_cooldown_until", datetime.now(timezone.utc).timestamp() + cd_h * 3600.0)
                                 self._set_float_state(breach_key, 0)
+                                if self.portfolio is not None:
+                                    self.portfolio.record_trade(
+                                        pair=pair.lower(),
+                                        side="SELL",
+                                        price=sl_exit_p,
+                                        amount=qty,
+                                        fee=sell_fee,
+                                        fee_asset="IDR",
+                                        is_paper=is_paper,
+                                        order_type="MARKET",
+                                    )
                                 with self.db.get_connection() as conn:
                                     conn.execute(
                                         "UPDATE satellite_positions SET status = 'CLOSED_SL', exit_price = ?, sell_fee_idr = ?, net_proceeds_idr = ?, net_profit_idr = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
