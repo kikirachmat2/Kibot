@@ -18,7 +18,7 @@ import os
 import time
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from urllib.parse import urlencode
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 import aiohttp
 
 logger = logging.getLogger("IndodaxClient")
