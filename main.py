@@ -186,6 +186,21 @@ class KiBotV3Orchestrator:
             except Exception:
                 open_orders = int(_prev.get("open_orders") or 0)
 
+            quant_champ = None
+            try:
+                _aq_path = _bo.path.join(_bo.path.dirname(_bo.path.abspath(__file__)), "data", "auto_quant_champion.json")
+                if _bo.path.isfile(_aq_path):
+                    _aq = _bj.loads(open(_aq_path, encoding="utf-8").read())
+                    _c_name = _aq.get("champion")
+                    _c_row = next((m for m in (_aq.get("models") or []) if m.get("strategy") == _c_name), {})
+                    quant_champ = {
+                        "strategy": _c_name,
+                        "live_target": _aq.get("live_target"),
+                        "total_roi_pct": _c_row.get("total_roi_pct"),
+                    }
+            except Exception:
+                quant_champ = None
+
             payload = {
                 "cash_idr": round(cash_idr, 2),
                 "btc_qty": round(btc_qty, 8),
@@ -195,6 +210,8 @@ class KiBotV3Orchestrator:
                 "open_orders": open_orders,
                 "updated_at": _btm.time(),
             }
+            if quant_champ:
+                payload["quant_champion"] = quant_champ
             _bfd, _btmp = _bt.mkstemp(dir=_bus_dir, prefix="port_", suffix=".tmp")
             with _bo.fdopen(_bfd, "w", encoding="utf-8") as _bf:
                 _bj.dump(payload, _bf, indent=2)
@@ -2005,9 +2022,98 @@ class KiBotV3Orchestrator:
                 print(f"⚠️ Error in limit_order_watchdog_loop: {e}", flush=True)
             await asyncio.sleep(60)
 
+    async def reconcile_startup_exchange_trades(self, pairs: tuple = ("btc_idr", "eth_idr")) -> Dict[str, Any]:
+        """Idempotently backfills missing live fills from Indodax GET /api/v2/myTrades on startup."""
+        summary: Dict[str, Any] = {"checked_pairs": 0, "backfilled": 0, "orders_closed": 0, "skipped": False}
+        if self.paper_mode or not getattr(self.indodax_client, "api_key", "") or not getattr(self.indodax_client, "api_secret", ""):
+            summary["skipped"] = True
+            return summary
+
+        cutoff_ms = (time.time() - 72 * 3600) * 1000.0
+        try:
+            with self.db.get_connection() as conn:
+                existing_oids = {
+                    str(r[0]) for r in conn.execute("SELECT order_id FROM transactions WHERE order_id IS NOT NULL").fetchall()
+                }
+        except Exception as exc:
+            print(f"⚠️ component=kibot_main action=reconcile_startup_exchange_trades error=read_tx:{exc}", flush=True)
+            return summary
+
+        open_orders_map = {
+            str(o.get("order_id")): o for o in (self.portfolio.get_open_orders(status="OPEN") or []) if o.get("order_id")
+        }
+
+        for pair in pairs:
+            try:
+                trades = await self.indodax_client.get_my_trades(pair, limit=25)
+                summary["checked_pairs"] += 1
+            except Exception as exc:
+                print(f"⚠️ component=kibot_main action=reconcile_startup_exchange_trades pair={pair} error={exc} next_auto_action=continue_startup", flush=True)
+                continue
+
+            for tr in trades or []:
+                if not isinstance(tr, dict):
+                    continue
+                oid = str(tr.get("orderId") or tr.get("order_id") or "").strip()
+                tid = str(tr.get("tradeId") or tr.get("id") or "").strip()
+                rec_oid = oid or (f"TRD_{tid}" if tid else "")
+                if not rec_oid or rec_oid in existing_oids:
+                    continue
+
+                tr_time_ms = float(tr.get("time") or tr.get("timestamp") or 0.0)
+                if tr_time_ms > 0 and tr_time_ms < 1e12:
+                    tr_time_ms *= 1000.0
+                matched_open = open_orders_map.get(oid) if oid else None
+                if not matched_open and tr_time_ms < cutoff_ms:
+                    continue
+
+                raw_side = str(tr.get("side") or tr.get("type") or "").upper()
+                if raw_side not in ("BUY", "SELL"):
+                    raw_side = "BUY" if tr.get("isBuyer") is True else ("SELL" if tr.get("isBuyer") is False else "BUY")
+                price = float(tr.get("price") or 0.0)
+                qty = float(tr.get("qty") or tr.get("amount") or tr.get("executedQty") or 0.0)
+                if price <= 0 or qty <= 0:
+                    continue
+                fee = float(tr.get("commission") or tr.get("fee") or 0.0)
+                fee_asset = str(tr.get("commissionAsset") or tr.get("feeAsset") or "IDR").upper()
+                order_type = "LIMIT" if tr.get("isMaker") else "MARKET"
+
+                try:
+                    self.portfolio.record_trade(
+                        pair=pair,
+                        side=raw_side,
+                        price=price,
+                        amount=qty,
+                        fee=fee,
+                        fee_asset=fee_asset,
+                        is_paper=False,
+                        order_type=order_type,
+                    )
+                    with self.db.get_connection() as conn:
+                        conn.execute(
+                            "UPDATE transactions SET order_id = ? WHERE id = (SELECT MAX(id) FROM transactions WHERE pair = ? AND side = ?)",
+                            (rec_oid, pair, raw_side),
+                        )
+                        conn.commit()
+                    existing_oids.add(rec_oid)
+                    summary["backfilled"] += 1
+                    if matched_open:
+                        self.portfolio.update_open_order_status(matched_open["id"], "FILLED")
+                        summary["orders_closed"] += 1
+                except Exception as exc:
+                    print(f"⚠️ component=kibot_main action=reconcile_startup_exchange_trades oid={rec_oid} error={exc}", flush=True)
+
+        if summary["backfilled"] or summary["orders_closed"]:
+            print(f"🔄 Startup myTrades reconciler: {summary}", flush=True)
+        return summary
+
     async def run(self):
         """Main asynchronous event loop executing daemon tasks."""
         print("🚀 KiBot V3 Orchestrator Starting...", flush=True)
+        try:
+            await self.reconcile_startup_exchange_trades()
+        except Exception as rec_err:
+            print(f"⚠️ Startup myTrades reconciler skipped: {rec_err}", flush=True)
         tasks = [
             asyncio.create_task(self.poll_telegram_updates()),
             asyncio.create_task(self.scheduler_loop()),

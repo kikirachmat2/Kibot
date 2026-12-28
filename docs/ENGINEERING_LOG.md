@@ -52,3 +52,12 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
 - **Fix/Change**: Enforced `IndodaxClient.snap_qty(..., quantity_increment)` and actual `api_res` fills across live order paths; refunded cash unconditionally on `EXPIRED_PRICE_SURGED`/`EXPIRED_FAILED`; aligned default risk caps to `0.15`/`0.20`; persisted `kpi_history` on boot + every 6h; added `line_buffering=True` + `logging.basicConfig`; wired `settings.DB_PATH` + `SLIPPAGE_RT=0.002`; checked SL/trail_stop before TP; evaluated only #1 IS champion on OOS.
 - **Verification Proof**: `py_compile`, full `pytest`, `scripts/check_secrets.py`, SG2 deploy & live `kibot-v3-core.service` + `auto_quant_lab.py` check.
 - **Next-Level Upgrade Proposal**: (1) Add exchange-side order fill reconciler checking Indodax `myTrades` on startup for any order placed during network blips; (2) Wire `auto_quant_champion.json` read-only telemetry into Zura's Lazarus Bus snapshot.
+
+## 2026-12-29 | Wave 3 | Indodax `myTrades` Startup Reconciler & Bus `quant_champion` Telemetry
+- **Files**: `ingestion/indodax_client.py`, `main.py`, `tests/test_wave3_mytrades_reconciler.py`
+- **Root Cause & Logic Trace**:
+  1. `IndodaxClient` lacked `GET /api/v2/myTrades`, so fills happening during restart/network blips were missing from `transactions` and could leave `OPEN` orders stale.
+  2. `portfolio_live.json` did not surface `auto_quant_champion.json` to Zura on the Lazarus Bus.
+- **Fix/Change**: Added `get_my_trades()` (normalizing list/`return`/`trades`/`data` wrappers), idempotent `reconcile_startup_exchange_trades()` called once on `run()` startup (deduped by `order_id`, transitions matched `OPEN -> FILLED`, 72h lookback, fail-safe try/except), and additive `quant_champion` field on `portfolio_live.json`.
+- **Verification Proof**: `py_compile`, full `pytest`, `scripts/check_secrets.py`, SG2 pull + `kibot-v3-core.service` active + `portfolio_live.json` contains `quant_champion`.
+- **Next-Level Upgrade Proposal**: Wire `auto_quant_champion.json` live target (`C_TrendEMA_PAXG` / `IDR_CASH`) behind a bounded dry-run-to-live feature flag so Core DCA can optionally rotate defensively into `PAXG_IDR` during sustained bear trends.

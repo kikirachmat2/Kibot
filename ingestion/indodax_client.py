@@ -231,6 +231,28 @@ class IndodaxClient:
             error_prefix="Indodax get_order error",
         )
 
+    async def get_my_trades(self, pair: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """Queries GET /api/v2/myTrades for exact exchange fill history (idempotent startup reconciler)."""
+        if not self.api_key or not self.api_secret:
+            raise ValueError("Missing Indodax API credentials.")
+        symbol = pair.lower().replace("_", "")
+        res = await self._request_v2(
+            "GET",
+            "/api/v2/myTrades",
+            {"symbol": symbol, "limit": max(1, min(1000, int(limit)))},
+            error_prefix="Indodax get_my_trades error",
+        )
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict):
+            for k in ("return", "trades", "data"):
+                val = res.get(k)
+                if isinstance(val, list):
+                    return val
+                if isinstance(val, dict) and isinstance(val.get("trades"), list):
+                    return val["trades"]
+        return []
+
     async def get_summaries(self) -> Dict[str, Any]:
         session = await self._get_session()
         async with session.get(f"{self.PUBLIC_BASE_URL}/summaries") as resp:
