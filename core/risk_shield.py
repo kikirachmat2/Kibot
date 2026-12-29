@@ -12,10 +12,12 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 try:
-    from config.fees import ROUNDTRIP_MAKER_MAKER_PCT
+    from config.fees import IDR_BUY_FEES, IDR_SELL_FEES, ROUNDTRIP_MAKER_MAKER_PCT
     DEFAULT_MAKER_FEE_RT = ROUNDTRIP_MAKER_MAKER_PCT / 100.0
+    DEFAULT_MAKER_TAKER_FEE_RT = (IDR_BUY_FEES.maker_pct + IDR_SELL_FEES.taker_pct) / 100.0
 except Exception:
     DEFAULT_MAKER_FEE_RT = 0.004322
+    DEFAULT_MAKER_TAKER_FEE_RT = 0.005322
 
 
 def compute_atr_position_scale(
@@ -96,7 +98,8 @@ def compute_mfe_trailing_stop(
     peak_gain = (peak - entry) / entry
     if peak_gain < 0.022:
         return None
-    floor_price = entry * (1.0 + maker_fee_rt + 0.005)
+    floor_rt = max(float(maker_fee_rt), DEFAULT_MAKER_TAKER_FEE_RT)
+    floor_price = entry * (1.0 + floor_rt + 0.005)
     trail_offset = max(0.008, min(0.018, (float(atr_pct or 1.5) / 100.0) * 1.1))
     trail_price = peak * (1.0 - trail_offset)
     return round(max(floor_price, trail_price), 2)

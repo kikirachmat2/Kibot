@@ -61,7 +61,7 @@ class KPITracker:
                 """
                 SELECT net_profit_idr, buy_fee_idr, sell_fee_idr
                 FROM satellite_positions
-                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE', 'CLOSED_MFE')
+                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE', 'CLOSED_MFE', 'CLOSED_SL')
                 ORDER BY id DESC
                 """
             ).fetchall()

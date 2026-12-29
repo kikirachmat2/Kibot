@@ -104,6 +104,12 @@ class Settings(BaseModel):
     SANDBOX_MIN_VOL_IDR: float = Field(default=2_000_000_000.0)
     SANDBOX_MAX_SPREAD_PCT: float = Field(default=0.30)
     SANDBOX_SHADOW_MIN_TRADES: int = Field(default=3)
+    AUTO_QUANT_EXEC_MODE: str = Field(
+        default_factory=lambda: os.getenv("AUTO_QUANT_EXEC_MODE", "INFLOW_ONLY").upper()
+    )
+    AUTO_QUANT_ROTATION_COOLDOWN_DAYS: int = Field(default=7)
+    AUTO_QUANT_MAX_ROTATION_PCT: float = Field(default=0.50)
+    AUTO_QUANT_MIN_ROTATION_IDR: float = Field(default=30000.0)
     SATELLITE_STRATEGY_CONFIG: dict = Field(default_factory=lambda: {
         "RS_MOMENTUM_LEADER": {"tp_pct": 0.075, "be_pct": 0.012, "be_days": 10, "buy_ttl_hours": 6},
         "DIP_MEAN_REVERSION": {"tp_pct": 0.045, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},

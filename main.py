@@ -41,7 +41,7 @@ from core.portfolio import PortfolioTracker
 from core.allocator import allocate
 from notifications.telegram_reporter import TelegramReporter
 from ingestion.indodax_client import IndodaxClient
-from intelligence.zura_gatekeeper import consult_zura_for_trade, is_system_paused
+from intelligence.zura_gatekeeper import check_kibot_gate, consult_zura_for_trade, is_system_paused
 from config.fees import IDR_BUY_FEES, IDR_SELL_FEES
 from config.settings import settings
 
@@ -82,6 +82,17 @@ class KiBotV3Orchestrator:
         self.health_host = health_host
         self.settings = settings_override or settings
         self.db = Database(db_path)
+        self._git_sha = ""
+        try:
+            import subprocess as _sp
+            _r = _sp.run(
+                ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=3,
+            )
+            if _r.returncode == 0:
+                self._git_sha = _r.stdout.strip()
+        except Exception:
+            self._git_sha = ""
         self.portfolio = PortfolioTracker(self.db)
         self.reporter = TelegramReporter(bot_token, chat_id)
         self.indodax_client = indodax_client or IndodaxClient()
@@ -170,11 +181,12 @@ class KiBotV3Orchestrator:
             cash_idr = float(bal.get("idr") or 0.0)
             btc_qty = float(bal.get("btc") or 0.0)
             eth_qty = float(bal.get("eth") or 0.0)
+            paxg_qty = float(bal.get("paxg") or 0.0)
 
             total_eq = 0.0
             try:
                 held = [a.upper() for a, q in bal.items() if a.lower() != "idr" and float(q or 0) > 0]
-                prices = self.get_current_prices(held or ["BTC", "ETH"])
+                prices = self.get_current_prices(sorted(set((held or ["BTC", "ETH"]) + ["PAXG"])))
                 total_eq = float(self.portfolio.get_nav(prices) or 0.0)
             except Exception:
                 total_eq = float(_prev.get("total_equity_idr") or 0.0)
@@ -188,9 +200,10 @@ class KiBotV3Orchestrator:
 
             quant_champ = None
             try:
-                _aq_path = _bo.path.join(_bo.path.dirname(_bo.path.abspath(__file__)), "data", "auto_quant_champion.json")
-                if _bo.path.isfile(_aq_path):
-                    _aq = _bj.loads(open(_aq_path, encoding="utf-8").read())
+                # Loads data/auto_quant_champion.json fallback via load_auto_quant_champion
+                from core.auto_quant_lab import load_auto_quant_champion
+                _aq = load_auto_quant_champion(self.db, max_age_sec=0.0)
+                if _aq:
                     _c_name = _aq.get("champion")
                     _c_row = next((m for m in (_aq.get("models") or []) if m.get("strategy") == _c_name), {})
                     quant_champ = {
@@ -201,17 +214,29 @@ class KiBotV3Orchestrator:
             except Exception:
                 quant_champ = None
 
+            ceo_dir = {}
+            try:
+                from intelligence.zura_gatekeeper import read_ceo_directives
+                ceo_dir = read_ceo_directives()
+            except Exception:
+                ceo_dir = {}
+
             payload = {
                 "cash_idr": round(cash_idr, 2),
                 "btc_qty": round(btc_qty, 8),
                 "eth_qty": round(eth_qty, 8),
+                "paxg_qty": round(paxg_qty, 8),
                 "total_equity_idr": round(total_eq, 2),
                 "detected_deposit_idr": float(_prev.get("detected_deposit_idr") or 100000.0),
                 "open_orders": open_orders,
                 "updated_at": _btm.time(),
             }
+            if getattr(self, "_git_sha", ""):
+                payload["git_sha"] = self._git_sha
             if quant_champ:
                 payload["quant_champion"] = quant_champ
+            if ceo_dir.get("active"):
+                payload["active_ceo_directive"] = ceo_dir
             _bfd, _btmp = _bt.mkstemp(dir=_bus_dir, prefix="port_", suffix=".tmp")
             with _bo.fdopen(_bfd, "w", encoding="utf-8") as _bf:
                 _bj.dump(payload, _bf, indent=2)
@@ -236,14 +261,16 @@ class KiBotV3Orchestrator:
         """
         import time
         now = time.time()
-        if now - self._price_cache_ts < 60.0:
+        targets = list(assets or ["BTC", "ETH", "USDT", "PAXG"])
+        missing_assets = [a for a in targets if a != "IDR" and float(self._price_cache.get(a) or 0.0) <= 0.0]
+        if (now - self._price_cache_ts < 60.0) and not missing_assets:
             return dict(self._price_cache)
 
-        targets = assets or ["BTC", "ETH", "USDT"]
+        fetch_targets = missing_assets if (now - self._price_cache_ts < 60.0 and missing_assets) else targets
         updated_prices = dict(self._price_cache)
 
         fetched_any = False
-        for asset in targets:
+        for asset in fetch_targets:
             if asset == "IDR":
                 updated_prices["IDR"] = 1.0
                 continue
@@ -380,8 +407,17 @@ class KiBotV3Orchestrator:
             }
 
         deployable_idr = float(amount_idr)
-        deploy_breakdown = allocate(deployable_idr)
-        if any(0 < v < 25_000.0 for v in deploy_breakdown.values()):
+        quant_target = self._resolve_effective_quant_target()
+        deploy_breakdown = allocate(deployable_idr, quant_target=quant_target)
+        if not deploy_breakdown:
+            return {
+                "success": True,
+                "total_deployed_idr": 0.0,
+                "executed_summary": [f"• Holding Rp {deployable_idr:,.0f} in IDR_CASH per auto_quant_champion."],
+                "errors": [],
+                "deploy_breakdown": {},
+            }
+        if len(deploy_breakdown) > 1 and any(0 < v < 25_000.0 for v in deploy_breakdown.values()):
             deploy_breakdown = {"BTC": deployable_idr}
         # Official taker fee from config/fees.py (0.2111% -> 0.002111)
         buy_fee_pct = IDR_BUY_FEES.taker_pct / 100.0
@@ -550,10 +586,19 @@ class KiBotV3Orchestrator:
                 "guardrail_breached": "MAX_MONTHLY_TOPUP_IDR"
             }
 
-        prices = self.get_current_prices(["BTC", "ETH"])
+        prices = self.get_current_prices(["BTC", "ETH", "PAXG"])
         deployable_idr = float(amount_idr)
-        deploy_breakdown = allocate(deployable_idr)
-        if any(0 < v < 25_000.0 for v in deploy_breakdown.values()):
+        quant_target = self._resolve_effective_quant_target()
+        deploy_breakdown = allocate(deployable_idr, quant_target=quant_target)
+        if not deploy_breakdown:
+            return {
+                "success": True,
+                "total_deployed_idr": 0.0,
+                "executed_summary": [f"• Holding Rp {deployable_idr:,.0f} in IDR_CASH per auto_quant_champion."],
+                "errors": [],
+                "deploy_breakdown": {},
+            }
+        if len(deploy_breakdown) > 1 and any(0 < v < 25_000.0 for v in deploy_breakdown.values()):
             deploy_breakdown = {"BTC": deployable_idr}
         maker_fee_pct = IDR_BUY_FEES.maker_pct / 100.0
 
@@ -912,7 +957,8 @@ class KiBotV3Orchestrator:
             }
 
         fg_score = fear_greed_score if fear_greed_score is not None else self.fetch_fear_and_greed_score()
-        prices = self.get_current_prices(["BTC", "ETH"])
+        held_assets = [a.upper() for a, q in (self.portfolio.get_holdings() or {}).items() if a.upper() != "IDR" and float(q or 0.0) > 0]
+        prices = self.get_current_prices(sorted(set(["BTC", "ETH", "PAXG"] + held_assets)))
         pnl_data = self.portfolio.calculate_floating_pnl(prices)
         positions_pnl = pnl_data.get("positions", {})
 
@@ -934,6 +980,7 @@ class KiBotV3Orchestrator:
                 sell_amount = round(min(amount * 0.50, max(amount * 0.25, 30_000.0 / max(1.0, curr_price))), 8)
             else:
                 sell_amount = round(amount * 0.15, 8)
+            sold_pct = round((sell_amount / max(1e-12, amount)) * 100.0, 1)
             est_sell_idr = round(sell_amount * curr_price, 2)
 
             check = {
@@ -946,12 +993,23 @@ class KiBotV3Orchestrator:
                 "reason": ""
             }
 
+            trailing_triggered = False
+            if is_micro_portfolio and hasattr(self.db, "get_state") and hasattr(self.db, "set_state"):
+                peak_key = f"core_peak_price_{asset}"
+                prev_peak = float(self.db.get_state(peak_key, "0") or 0.0)
+                if pnl_pct >= 8.0:
+                    peak_now = max(prev_peak, curr_price)
+                    self.db.set_state(peak_key, f"{peak_now:.2f}")
+                    if peak_now > 0 and ((peak_now - curr_price) / peak_now) >= 0.025 and pnl_pct >= 6.0:
+                        trailing_triggered = True
+                elif pnl_pct < 4.0 and prev_peak > 0:
+                    self.db.set_state(peak_key, "0")
+
             pnl_req = 8.0 if is_micro_portfolio else 25.0
-            fg_req = 0 if (is_micro_portfolio and pnl_pct >= 8.0) else (68 if is_micro_portfolio else 78)
-            if pnl_pct < pnl_req and not (is_micro_portfolio and fg_score >= 68 and pnl_pct >= 6.0):
-                check["reason"] = f"Floating profit {pnl_pct:+.1f}% < +{pnl_req:.1f}% target"
-            elif fg_req > 0 and fg_score < fg_req:
-                check["reason"] = f"Fear & Greed {fg_score} < {fg_req} (belum Extreme Greed)"
+            fg_req = 72 if is_micro_portfolio else 78
+            micro_ok = is_micro_portfolio and (trailing_triggered or fg_score >= 72 or pnl_pct >= 18.0)
+            if (is_micro_portfolio and not micro_ok) or (not is_micro_portfolio and (pnl_pct < pnl_req or fg_score < fg_req)):
+                check["reason"] = f"Floating profit {pnl_pct:+.1f}% < +{pnl_req:.1f}% target / Extreme Greed F&G {fg_score} < {fg_req} (or 2.5% peak pullback)"
             elif est_sell_idr < 25_000:
                 check["reason"] = f"Nilai jual Rp {est_sell_idr:,.0f} < batas minimum Rp 25.000"
             elif in_cooldown:
@@ -959,99 +1017,130 @@ class KiBotV3Orchestrator:
                 check["reason"] = f"Masih dalam masa cooldown 14 hari ({days_left} hari tersisa)"
             else:
                 check["eligible"] = True
-                check["reason"] = "Semua 4 kriteria terpenuhi!"
+                check["reason"] = "Semua kriteria terpenuhi!"
 
                 pair_name = f"{asset.lower()}_idr"
+                prec = 1000.0 if asset in ("BTC", "ETH") else 1.0
                 qty_inc = 1e-8
                 if not self.paper_mode:
                     try:
                         rules = await self.indodax_client.get_pair_rules()
                         r = rules.get(pair_name.replace("_", "")) or rules.get(pair_name) or {}
+                        prec = float(r.get("price_precision") or prec)
                         qty_inc = float(r.get("quantity_increment") or 1e-8)
                     except Exception:
                         qty_inc = 1e-8
                 sell_amount = IndodaxClient.snap_qty(sell_amount, qty_inc)
-                est_sell_idr = round(sell_amount * curr_price, 2)
-                sell_fee = round(est_sell_idr * (IDR_SELL_FEES.taker_pct / 100.0), 2)
+                limit_sell_price = IndodaxClient.snap_price(curr_price, prec, round_down=False)
+                est_sell_idr = round(sell_amount * limit_sell_price, 2)
+                sell_fee = round(est_sell_idr * (IDR_SELL_FEES.maker_pct / 100.0), 2)
 
                 self.event_detector.set_trade_happened(True)
                 try:
-                    actual_price = curr_price
+                    actual_price = limit_sell_price
                     actual_amount = sell_amount
                     actual_fee = sell_fee
+                    placed_pending = False
                     if not self.paper_mode:
+                        try:
+                            tk = await self.indodax_client.get_ticker(pair_name)
+                            b_bid = float(tk.get("buy") or 0.0)
+                            b_ask = float(tk.get("sell") or 0.0)
+                            if b_ask > 0:
+                                limit_sell_price = IndodaxClient.snap_price(max(b_ask, b_bid + prec), prec, round_down=False)
+                        except Exception:
+                            pass
                         api_res = await self.indodax_client.place_sell_order(
                             pair=pair_name,
-                            price=curr_price,
+                            price=limit_sell_price,
                             amount_asset=sell_amount,
-                            order_type="MARKET"
+                            order_type="LIMIT"
                         ) or {}
-                        _raw_p = float(api_res.get("price") or 0.0)
-                        _raw_q = float(api_res.get("executedQty") or api_res.get("executed_quantity") or api_res.get("quantity") or 0.0)
-                        _raw_f = float(api_res.get("fee") or 0.0)
-                        if _raw_p > 0:
-                            actual_price = _raw_p
-                        if _raw_q > 0:
-                            actual_amount = _raw_q
-                        if _raw_f > 0:
-                            actual_fee = _raw_f
-                        est_sell_idr = round(actual_amount * actual_price, 2)
-                        sell_fee = actual_fee
+                        oid = str(api_res.get("orderId") or api_res.get("order_id") or "")
+                        api_status = str(api_res.get("status") or "").upper()
+                        if api_status not in ("FILLED", "CLOSED") and oid:
+                            exp_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+                            self.portfolio.save_open_order(
+                                pair=pair_name,
+                                side="SELL",
+                                order_type="LIMIT",
+                                price=limit_sell_price,
+                                amount=sell_amount,
+                                amount_idr=est_sell_idr,
+                                expires_at=exp_iso,
+                                order_id=oid,
+                                is_paper=False,
+                            )
+                            placed_pending = True
+                        else:
+                            _raw_p = float(api_res.get("price") or 0.0)
+                            _raw_q = float(api_res.get("executedQty") or api_res.get("executed_quantity") or api_res.get("quantity") or 0.0)
+                            _raw_f = float(api_res.get("fee") or 0.0)
+                            if _raw_p > 0:
+                                actual_price = _raw_p
+                            if _raw_q > 0:
+                                actual_amount = _raw_q
+                            if _raw_f > 0:
+                                actual_fee = _raw_f
+                            est_sell_idr = round(actual_amount * actual_price, 2)
+                            sell_fee = actual_fee
 
-                    self.portfolio.record_trade(
-                        pair=pair_name,
-                        side="SELL",
-                        price=actual_price,
-                        amount=actual_amount,
-                        fee=actual_fee,
-                        fee_asset="IDR",
-                        is_paper=self.paper_mode
-                    )
-
-                    net_cash = est_sell_idr - sell_fee
-                    self.portfolio.deposit_cash(net_cash, record_event=False)
-                    if hasattr(self.db, "get_state") and hasattr(self.db, "set_state"):
-                        prev_pt_res = float(self.db.get_state("profit_take_reserve_idr", "0") or 0.0)
-                        self.db.set_state("profit_take_reserve_idr", f"{prev_pt_res + net_cash:.2f}")
-
-                    meta = {
-                        "pnl_pct": pnl_pct,
-                        "fear_greed_score": fg_score,
-                        "proceeds_idr": est_sell_idr,
-                        "fee_idr": sell_fee,
-                        "net_cash_idr": net_cash,
-                        "price": curr_price,
-                        "is_paper": self.paper_mode
-                    }
-                    with self.db.get_connection() as conn:
-                        conn.execute(
-                            """
-                            INSERT INTO events (event_type, asset, amount, metadata_json)
-                            VALUES ('partial_profit_take', ?, ?, ?)
-                            """,
-                            (asset, sell_amount, json.dumps(meta))
+                    if not placed_pending:
+                        self.portfolio.record_trade(
+                            pair=pair_name,
+                            side="SELL",
+                            price=actual_price,
+                            amount=actual_amount,
+                            fee=actual_fee,
+                            fee_asset="IDR",
+                            is_paper=self.paper_mode
                         )
-                        conn.commit()
 
-                    executed_sells.append({
-                        "asset": asset,
-                        "amount_sold": sell_amount,
-                        "price": curr_price,
-                        "gross_idr": est_sell_idr,
-                        "net_idr": net_cash,
-                        "pnl_pct": pnl_pct
-                    })
+                        net_cash = est_sell_idr - sell_fee
+                        self.portfolio.deposit_cash(net_cash, record_event=False)
+                        if hasattr(self.db, "get_state") and hasattr(self.db, "set_state"):
+                            prev_pt_res = float(self.db.get_state("profit_take_reserve_idr", "0") or 0.0)
+                            self.db.set_state("profit_take_reserve_idr", f"{prev_pt_res + net_cash:.2f}")
+                            self.db.set_state(f"core_peak_price_{asset}", "0")
 
-                    if self.reporter.bot_token:
-                        await self.reporter.send_message(
-                            f"🎉 <b>[PARTIAL PROFIT TAKE DIEKSEKUSI]</b> ({'PAPER' if self.paper_mode else 'LIVE'})\n\n"
-                            f"💎 <b>Aset</b>: {asset}\n"
-                            f"📈 <b>Floating Profit</b>: +{pnl_pct:.1f}%\n"
-                            f"🔥 <b>Sentimen Pasar</b>: F&G {fg_score} (Extreme Greed)\n"
-                            f"💰 <b>Jumlah Dijual</b>: 15% ({sell_amount:.6f} {asset})\n"
-                            f"💵 <b>Dana Kas Diamankan</b>: Rp {net_cash:,.0f}\n\n"
-                            f"<i>Keuntungan sukses dikonversi ke kas IDR untuk amunisi serok bawah saat pasar koreksi.</i>"
-                        )
+                        meta = {
+                            "pnl_pct": pnl_pct,
+                            "fear_greed_score": fg_score,
+                            "proceeds_idr": est_sell_idr,
+                            "fee_idr": sell_fee,
+                            "net_cash_idr": net_cash,
+                            "price": actual_price,
+                            "is_paper": self.paper_mode
+                        }
+                        with self.db.get_connection() as conn:
+                            conn.execute(
+                                """
+                                INSERT INTO events (event_type, asset, amount, metadata_json)
+                                VALUES ('partial_profit_take', ?, ?, ?)
+                                """,
+                                (asset, actual_amount, json.dumps(meta))
+                            )
+                            conn.commit()
+
+                        executed_sells.append({
+                            "asset": asset,
+                            "amount_sold": actual_amount,
+                            "price": actual_price,
+                            "gross_idr": est_sell_idr,
+                            "net_idr": net_cash,
+                            "pnl_pct": pnl_pct
+                        })
+
+                        if self.reporter.bot_token:
+                            await self.reporter.send_message(
+                                f"🎉 <b>[PARTIAL PROFIT TAKE DIEKSEKUSI]</b> ({'PAPER' if self.paper_mode else 'LIVE'})\n\n"
+                                f"💎 <b>Aset</b>: {asset}\n"
+                                f"📈 <b>Floating Profit</b>: +{pnl_pct:.1f}%\n"
+                                f"🔥 <b>Sentimen Pasar</b>: F&G {fg_score}\n"
+                                f"💰 <b>Jumlah Dijual</b>: {sold_pct:.1f}% ({actual_amount:.6f} {asset})\n"
+                                f"💵 <b>Dana Kas Diamankan</b>: Rp {net_cash:,.0f}\n\n"
+                                f"<i>Keuntungan sukses dikonversi ke kas IDR via Maker LIMIT.</i>"
+                            )
                 finally:
                     self.event_detector.set_trade_happened(False)
 
@@ -1527,6 +1616,18 @@ class KiBotV3Orchestrator:
                 week_key = now_wib.strftime("%Y-W%W")
                 month_key = now_wib.strftime("%Y-%m")
 
+                # Daily Auto-Quant Tournament at 07:05 WIB
+                if now_wib.hour == 7 and now_wib.minute == 5 and self.db.get_state("last_fired_auto_quant") != day_key:
+                    print("🧪 Triggering Scheduled Daily 07:05 WIB Auto-Quant Tournament...", flush=True)
+                    try:
+                        from core.auto_quant_lab import run_tournament
+                        await asyncio.to_thread(run_tournament)
+                        self.db.set_state("last_fired_auto_quant", day_key)
+                        if self._effective_auto_quant_mode() == "ROTATE_DEFENSIVE":
+                            await self._evaluate_defensive_core_rotation()
+                    except Exception as aq_err:
+                        print(f"⚠️ Auto-Quant tournament error: {aq_err}", flush=True)
+
                 # Daily Report at 08:00 WIB
                 if now_wib.hour == 8 and now_wib.minute == 0 and self.db.get_state("last_fired_daily") != day_key:
                     print("📢 Triggering Scheduled Daily 08:00 WIB Report...", flush=True)
@@ -1650,7 +1751,7 @@ class KiBotV3Orchestrator:
 
                 if not self.paper_mode:
                     try:
-                        _p_rec = self.get_current_prices(["BTC", "ETH", "USDT"])
+                        _p_rec = self.get_current_prices(["BTC", "ETH", "USDT", "PAXG"])
                         self.portfolio.reconcile_from_exchange_balances(current_bal, _p_rec)
                     except Exception as rec_err:
                         print(f"⚠️ Exchange balance reconcile warning: {rec_err}", flush=True)
@@ -1864,7 +1965,7 @@ class KiBotV3Orchestrator:
                         now_kpi = time.time()
                         last_hist_ts = float(getattr(self, "_last_kpi_hist_ts", 0.0) or 0.0)
                         should_save_hist = (now_kpi - last_hist_ts) >= 21600.0
-                        prices_kpi = self.get_current_prices(["BTC", "ETH", "USDT"])
+                        prices_kpi = self.get_current_prices(["BTC", "ETH", "USDT", "PAXG"])
                         self.kpi_tracker.compute_and_save(
                             prices=prices_kpi,
                             fng_score=self.fetch_fear_and_greed_score(),
@@ -2022,7 +2123,95 @@ class KiBotV3Orchestrator:
                 print(f"⚠️ Error in limit_order_watchdog_loop: {e}", flush=True)
             await asyncio.sleep(60)
 
-    async def reconcile_startup_exchange_trades(self, pairs: tuple = ("btc_idr", "eth_idr")) -> Dict[str, Any]:
+    def _effective_auto_quant_mode(self) -> str:
+        """Returns effective AUTO_QUANT_EXEC_MODE after downgrade-only CEO directive clamp."""
+        rank = {"SHADOW": 0, "INFLOW_ONLY": 1, "ROTATE_DEFENSIVE": 2}
+        base = str(getattr(self.settings, "AUTO_QUANT_EXEC_MODE", "INFLOW_ONLY") or "INFLOW_ONLY").upper()
+        if base not in rank:
+            base = "INFLOW_ONLY"
+        try:
+            from intelligence.zura_gatekeeper import read_ceo_directives
+            d_mode = read_ceo_directives().get("max_auto_quant_mode")
+            if d_mode in rank and rank[d_mode] < rank[base]:
+                return d_mode
+        except Exception:
+            pass
+        return base
+
+    def _resolve_effective_quant_target(self) -> Optional[str]:
+        if self._effective_auto_quant_mode() not in ("INFLOW_ONLY", "ROTATE_DEFENSIVE"):
+            return None
+        try:
+            from core.auto_quant_lab import load_auto_quant_champion
+            champ = load_auto_quant_champion(self.db)
+            return str(champ.get("live_target") or "").upper() or None
+        except Exception:
+            return None
+
+    async def _evaluate_defensive_core_rotation(self) -> Dict[str, Any]:
+        """Guarded daily Core defensive rotation (ONLY when AUTO_QUANT_EXEC_MODE == ROTATE_DEFENSIVE)."""
+        if self._effective_auto_quant_mode() != "ROTATE_DEFENSIVE":
+            return {"executed": False, "reason": "MODE_NOT_ROTATE_DEFENSIVE"}
+        gate_res = check_kibot_gate()
+        if not gate_res.get("allowed"):
+            return {"executed": False, "reason": f"GATE_BLOCKED:{gate_res.get('reason_code')}"}
+        from core.auto_quant_lab import load_auto_quant_champion
+        champ = load_auto_quant_champion(self.db, max_age_sec=172800.0)
+        target = str(champ.get("live_target") or "").upper()
+        if target not in ("PAXG_IDR", "IDR_CASH"):
+            return {"executed": False, "reason": f"NO_DEFENSIVE_TARGET:{target}"}
+        now_ts = time.time()
+        cd_sec = float(getattr(self.settings, "AUTO_QUANT_ROTATION_COOLDOWN_DAYS", 7)) * 86400.0
+        last_rot = float(self.db.get_state("last_core_rotation_ts", "0") or 0.0)
+        if last_rot > 0 and (now_ts - last_rot) < cd_sec:
+            return {"executed": False, "reason": "COOLDOWN_ACTIVE"}
+        fg = self.fetch_fear_and_greed_score()
+        if fg < 25:
+            return {"executed": False, "reason": f"PANIC_SELL_BLOCKED_FNG_{fg}"}
+
+        prices = self.get_current_prices(["BTC", "ETH", "PAXG"])
+        holdings = self.portfolio.get_holdings() or {}
+        max_pct = min(0.50, max(0.10, float(getattr(self.settings, "AUTO_QUANT_MAX_ROTATION_PCT", 0.50))))
+        min_rot_idr = max(25_000.0, float(getattr(self.settings, "AUTO_QUANT_MIN_ROTATION_IDR", 30_000.0)))
+        rotated: List[Dict[str, Any]] = []
+        for asset in ("BTC", "ETH"):
+            qty = float(holdings.get(asset) or 0.0)
+            px = float(prices.get(asset) or 0.0)
+            if qty <= 0 or px <= 0:
+                continue
+            sell_idr = round(qty * max_pct * px, 2)
+            if sell_idr < min_rot_idr:
+                continue
+            zura = consult_zura_for_trade(pair=f"{asset}_IDR", action="SELL", amount_idr=sell_idr, price_idr=px, fear_greed_score=fg)
+            if not zura.get("is_approved"):
+                continue
+            prec = 1000.0
+            qty_inc = 1e-8
+            if not self.paper_mode:
+                try:
+                    rules = await self.indodax_client.get_pair_rules()
+                    r = rules.get(f"{asset.lower()}idr") or rules.get(f"{asset.lower()}_idr") or {}
+                    prec = float(r.get("price_precision") or 1000.0)
+                    qty_inc = float(r.get("quantity_increment") or 1e-8)
+                except Exception:
+                    pass
+            sell_qty = IndodaxClient.snap_qty(qty * max_pct, qty_inc)
+            sell_px = IndodaxClient.snap_price(px, prec, round_down=False)
+            if sell_qty <= 0 or (sell_qty * sell_px) < min_rot_idr:
+                continue
+            if not self.paper_mode:
+                api_res = await self.indodax_client.place_sell_order(f"{asset.lower()}_idr", sell_px, sell_qty, order_type="LIMIT") or {}
+                oid = str(api_res.get("orderId") or api_res.get("order_id") or "")
+                if not oid:
+                    continue
+                if str(api_res.get("status") or "").upper() not in ("FILLED", "CLOSED"):
+                    exp_iso = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
+                    self.portfolio.save_open_order(f"{asset.lower()}_idr", "SELL", "LIMIT", sell_px, sell_qty, round(sell_qty * sell_px, 2), exp_iso, oid, is_paper=False)
+            self.db.set_state("last_core_rotation_ts", f"{now_ts:.2f}")
+            rotated.append({"asset": asset, "target": target, "qty": sell_qty, "price": sell_px})
+        return {"executed": len(rotated) > 0, "target": target, "rotated": rotated}
+
+    async def reconcile_startup_exchange_trades(self, pairs: tuple = ("btc_idr", "eth_idr", "paxg_idr")) -> Dict[str, Any]:
         """Idempotently backfills missing live fills from Indodax GET /api/v2/myTrades on startup."""
         summary: Dict[str, Any] = {"checked_pairs": 0, "backfilled": 0, "orders_closed": 0, "skipped": False}
         if self.paper_mode or not getattr(self.indodax_client, "api_key", "") or not getattr(self.indodax_client, "api_secret", ""):

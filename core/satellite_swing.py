@@ -618,6 +618,7 @@ class SatelliteSwingManager:
                             sl_exit_ok = True
                             sl_exit_p = IndodaxClient.snap_price(min(sl_price, last_p), prec, round_down=True)
                             sl_fee_rate = IDR_SELL_FEES.taker_pct / 100.0
+                            sl_qty = float(pos["qty"])
                             if not is_paper:
                                 sl_exit_ok = False
                                 try:
@@ -629,15 +630,28 @@ class SatelliteSwingManager:
                                     res_sl = await self.client.place_sell_order(pair, sl_exit_p, float(pos["qty"]), order_type="MARKET")
                                     if res_sl and (res_sl.get("orderId") or res_sl.get("order_id")):
                                         sl_exit_ok = True
+                                        _raw_p = float(res_sl.get("price") or 0.0)
+                                        _raw_q = float(res_sl.get("executedQty") or res_sl.get("executed_quantity") or res_sl.get("quantity") or 0.0)
+                                        _raw_f = float(res_sl.get("fee") or 0.0)
+                                        if _raw_p > 0:
+                                            sl_exit_p = _raw_p
+                                        if _raw_q > 0:
+                                            sl_qty = _raw_q
+                                        sl_explicit_fee = _raw_f if _raw_f > 0 else None
+                                    else:
+                                        sl_explicit_fee = None
                                 except Exception as exc:
+                                    sl_explicit_fee = None
                                     logger.warning(f"Live Hard SL exit failed for {pair} (pid={pid}): {exc}")
+                            else:
+                                sl_explicit_fee = None
                             if sl_exit_ok:
                                 closed_positions += 1
                                 trade_happened = True
-                                qty = float(pos["qty"])
+                                qty = sl_qty
                                 total_cost = float(pos["total_cost_idr"])
                                 gross = round(qty * sl_exit_p, 2)
-                                sell_fee = round(gross * sl_fee_rate, 2)
+                                sell_fee = round(sl_explicit_fee, 2) if sl_explicit_fee is not None else round(gross * sl_fee_rate, 2)
                                 net_proceeds = round(gross - sell_fee, 2)
                                 net_profit = round(net_proceeds - total_cost, 2)
                                 self.add_dry_powder(net_proceeds)
@@ -707,6 +721,8 @@ class SatelliteSwingManager:
                         mfe_exit_ok = True
                         mfe_exit_p = IndodaxClient.snap_price(min(trail_stop, last_p), prec, round_down=True)
                         mfe_fee_rate = f_s
+                        mfe_qty = float(pos["qty"])
+                        mfe_explicit_fee = None
                         if not is_paper:
                             mfe_exit_ok = False
                             try:
@@ -725,16 +741,25 @@ class SatelliteSwingManager:
                                 if res_mfe and (res_mfe.get("orderId") or res_mfe.get("order_id")):
                                     mfe_exit_ok = True
                                     mfe_fee_rate = IDR_SELL_FEES.taker_pct / 100.0
+                                    _raw_p = float(res_mfe.get("price") or 0.0)
+                                    _raw_q = float(res_mfe.get("executedQty") or res_mfe.get("executed_quantity") or res_mfe.get("quantity") or 0.0)
+                                    _raw_f = float(res_mfe.get("fee") or 0.0)
+                                    if _raw_p > 0:
+                                        mfe_exit_p = _raw_p
+                                    if _raw_q > 0:
+                                        mfe_qty = _raw_q
+                                    if _raw_f > 0:
+                                        mfe_explicit_fee = _raw_f
                             except Exception as exc:
                                 logger.warning(f"Live MFE trailing exit failed for {pair} (pid={pid}): {exc}")
                         if mfe_exit_ok:
                             closed_positions += 1
                             if not is_shadow:
                                 trade_happened = True
-                            qty = float(pos["qty"])
+                            qty = mfe_qty
                             total_cost = float(pos["total_cost_idr"])
                             gross = round(qty * mfe_exit_p, 2)
-                            sell_fee = round(gross * mfe_fee_rate, 2)
+                            sell_fee = round(mfe_explicit_fee, 2) if mfe_explicit_fee is not None else round(gross * mfe_fee_rate, 2)
                             net_proceeds = round(gross - sell_fee, 2)
                             net_profit = round(net_proceeds - total_cost, 2)
                             net_roi_pct = round((net_profit / total_cost) * 100.0, 2) if total_cost > 0 else 0.0
@@ -979,19 +1004,29 @@ class SatelliteSwingManager:
                     logger.debug(f"ATR/correlation guard fallback for {cand.get('pair') if cand else 'none'}: {exc}")
 
             if cand:
-                effective_mult = min(gate_mult, pair_atr_scale)
-                base_budget = slot_budget
-                if cand.get("is_sandbox") and float(cand.get("max_capital_pct") or 0.0) > 0:
-                    base_budget = min(slot_budget, total_equity_idr * float(cand["max_capital_pct"]))
-                scaled_budget = round(base_budget * effective_mult, 2)
-                f_b = IDR_BUY_FEES.maker_pct / 100.0
-                exchange_min_idr = max(10_000.0, float(cand.get("trade_min_base_currency") or 10_000.0))
-                min_required_budget = round(exchange_min_idr * (1.0 + f_b), 2)
-                if scaled_budget < min_required_budget:
-                    if shield_mode == "NORMAL_STABLE" and gate_mult >= 0.75 and self.get_dry_powder_idr() >= min_required_budget:
-                        scaled_budget = min_required_budget
-                    else:
-                        cand = None
+                from intelligence.zura_gatekeeper import read_ceo_directives
+                ceo_dir = read_ceo_directives()
+                if ceo_dir.get("freeze"):
+                    logger.info("CEO directive freeze active; skipping satellite entry.")
+                    cand = None
+                elif cand.get("strategy_name") == "RANGE_GRID_HARVESTER" and total_equity_idr < 250_000.0 and cand["pair"] in open_pairs:
+                    logger.info(f"Skipping RANGE_GRID_HARVESTER Rung 2 for {cand['pair']} at micro equity Rp {total_equity_idr:,.0f}")
+                    cand = None
+                else:
+                    directive_mult = float(ceo_dir.get("risk_multiplier", 1.0))
+                    effective_mult = min(gate_mult, pair_atr_scale, directive_mult)
+                    base_budget = slot_budget
+                    if cand.get("is_sandbox") and float(cand.get("max_capital_pct") or 0.0) > 0:
+                        base_budget = min(slot_budget, total_equity_idr * float(cand["max_capital_pct"]))
+                    scaled_budget = round(base_budget * effective_mult, 2)
+                    f_b = IDR_BUY_FEES.maker_pct / 100.0
+                    exchange_min_idr = max(10_000.0, float(cand.get("trade_min_base_currency") or 10_000.0))
+                    min_required_budget = round(exchange_min_idr * (1.0 + f_b), 2)
+                    if scaled_budget < min_required_budget:
+                        if shield_mode == "NORMAL_STABLE" and gate_mult >= 0.75 and self.get_dry_powder_idr() >= min_required_budget:
+                            scaled_budget = min_required_budget
+                        else:
+                            cand = None
 
             if cand:
                 zura = consult_zura_for_trade(

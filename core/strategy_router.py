@@ -88,7 +88,7 @@ class StrategyRouter:
                 """
                 SELECT strategy_name, status, net_profit_idr, total_cost_idr, be_ratcheted
                 FROM satellite_positions
-                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE', 'CLOSED_MFE')
+                WHERE is_shadow = 0 AND status IN ('CLOSED_TP', 'CLOSED_BE', 'CLOSED_MFE', 'CLOSED_SL')
                 """
             ).fetchall()
 
@@ -154,12 +154,14 @@ class StrategyRouter:
     ) -> Dict[str, Any]:
         regime = self.classify_regime(fng_score, btc_24h_pct, breadth_up_pct, news_sentiment)
         btc_w, eth_w = get_regime_weights(regime, fng_score)
-        if regime in ("EXTREME_FEAR", "BEARISH"):
-            base_order = ["RS_MOMENTUM_LEADER"]
+        if regime == "EXTREME_FEAR":
+            base_order = ["RS_MOMENTUM_LEADER", "CAPITULATION_SNIPER"]
+        elif regime == "BEARISH":
+            base_order = ["RS_MOMENTUM_LEADER", "DIP_MEAN_REVERSION"]
         elif regime == "BULLISH_MOMENTUM":
-            base_order = ["RS_MOMENTUM_LEADER", "MOMENTUM_PULLBACK"]
+            base_order = ["RS_MOMENTUM_LEADER", "MOMENTUM_PULLBACK", "DIP_MEAN_REVERSION"]
         else:
-            base_order = ["RS_MOMENTUM_LEADER", "MOMENTUM_PULLBACK"]
+            base_order = ["RS_MOMENTUM_LEADER", "RANGE_GRID_HARVESTER", "DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK"]
 
         scores = self.get_strategy_scores()
         # Append matching LIVE_ELIGIBLE sandbox strategies
@@ -193,8 +195,8 @@ class StrategyRouter:
 
         aq_champ = {}
         try:
-            raw_aq = self.db.get_state("auto_quant_champion")
-            aq_champ = json.loads(raw_aq) if isinstance(raw_aq, str) and raw_aq else (raw_aq if isinstance(raw_aq, dict) else {})
+            from core.auto_quant_lab import load_auto_quant_champion
+            aq_champ = load_auto_quant_champion(self.db)
         except Exception:
             aq_champ = {}
         return {
@@ -242,8 +244,8 @@ class StrategyRouter:
         if gate_data is None:
             gate_data = self._read_gate_safe()
         try:
-            raw_aq = self.db.get_state("auto_quant_champion")
-            aq_d = json.loads(raw_aq) if isinstance(raw_aq, str) and raw_aq else (raw_aq if isinstance(raw_aq, dict) else {})
+            from core.auto_quant_lab import load_auto_quant_champion
+            aq_d = load_auto_quant_champion(self.db)
             if aq_d.get("live_target") == "IDR_CASH":
                 return None
         except Exception:
@@ -251,7 +253,7 @@ class StrategyRouter:
         if str(gate_data.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE":
             return None
         sym = str(coin.get("base_asset") or pair.split("_")[0]).upper()
-        if sym != "BTC" and gate_data.get("allow_altcoins") is False:
+        if sym not in ("BTC", "PAXG") and gate_data.get("allow_altcoins") is False:
             return None
         blacklist = {str(x).upper() for x in (gate_data.get("coin_blacklist") or [])}
         if sym in blacklist:
@@ -275,7 +277,8 @@ class StrategyRouter:
             limit_raw = bid_p if bid_p > 0 else last_p * 0.999
             tp_pct, be_pct, be_days, buy_ttl_hours = 0.075, 0.012, 10, 6
         elif strategy_name == "DIP_MEAN_REVERSION":
-            if not (0 <= fng_score <= 72) or tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP"):
+            allowed_tiers = ("TIER1_BLUECHIP",) if (fng_score <= 35 or btc_24h_pct <= -4.0) else ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP")
+            if not (0 <= fng_score <= 72) or tier not in allowed_tiers:
                 return None
             if spread > 0.40 or range_24h > 35.0 or not (2.5 <= pullback <= 6.5) or rpos > 0.30 or not (-8.0 <= chg24 <= 1.0):
                 return None
@@ -291,7 +294,7 @@ class StrategyRouter:
         elif strategy_name == "RANGE_GRID_HARVESTER":
             if not (35 <= fng_score <= 65) or abs(btc_24h_pct) >= 2.5 or tier != "TIER1_BLUECHIP":
                 return None
-            if vol_idr < 2_000_000_000.0 or spread > 0.20 or not (2.0 <= range_24h <= 10.0) or abs(chg24) > 3.0 or rpos > 0.65:
+            if vol_idr < 2_000_000_000.0 or spread > 0.25 or not (2.0 <= range_24h <= 10.0) or abs(chg24) > 3.0 or rpos > 0.65:
                 return None
             if pair in open_rung1_prices:
                 limit_raw = open_rung1_prices[pair] * 0.960

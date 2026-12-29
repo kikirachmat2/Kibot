@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -18,13 +19,37 @@ from typing import Any, Dict, List, Optional
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-try:
-    from config.settings import settings as _settings
-    _default_db = getattr(_settings, "DB_PATH", "") or str(BASE_DIR / "kibot_v3.db")
-except Exception:
-    _default_db = str(BASE_DIR / "kibot_v3.db")
+_root_db = BASE_DIR / "kibot_v3.db"
+_data_db = BASE_DIR / "data" / "kibot_v3.db"
+_default_db = str(_root_db if _root_db.exists() else _data_db)
 DB_PATH = Path(os.getenv("KIBOT_DB_PATH") or os.getenv("DB_PATH") or _default_db)
 OUT_JSON = BASE_DIR / "data" / "auto_quant_champion.json"
+
+
+def load_auto_quant_champion(db=None, max_age_sec: float = 172800.0) -> Dict[str, Any]:
+    """Load fresh auto_quant_champion from DB system_state with atomic JSON file fallback."""
+    doc: Dict[str, Any] = {}
+    if db is not None and hasattr(db, "get_state"):
+        try:
+            raw = db.get_state("auto_quant_champion")
+            parsed = json.loads(raw) if isinstance(raw, str) and raw else (raw if isinstance(raw, dict) else {})
+            if isinstance(parsed, dict) and parsed.get("champion"):
+                doc = parsed
+        except Exception:
+            doc = {}
+    if not doc and OUT_JSON.is_file():
+        try:
+            parsed = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and parsed.get("champion"):
+                doc = parsed
+        except Exception:
+            doc = {}
+    if not doc:
+        return {}
+    ts = float(doc.get("ts") or 0.0)
+    if ts > 0 and max_age_sec > 0 and (time.time() - ts) > max_age_sec:
+        return {}
+    return doc
 FEE_RT = 0.004322  # Maker-Maker round-trip (config/fees.py)
 SLIPPAGE_RT = float(os.getenv("QUANT_SLIPPAGE_RT", "0.002"))
 TOTAL_COST_RT = FEE_RT + SLIPPAGE_RT
@@ -222,8 +247,13 @@ def run_tournament() -> Dict[str, Any]:
     }
 
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.chmod(OUT_JSON, 0o644)
+    fd, tmp_p = tempfile.mkstemp(dir=str(OUT_JSON.parent), prefix="aq_", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp_p, 0o644)
+    os.replace(tmp_p, OUT_JSON)
 
     if DB_PATH.exists():
         with sqlite3.connect(str(DB_PATH), timeout=10) as conn:

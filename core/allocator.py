@@ -3,7 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 try:
     from dotenv import load_dotenv
@@ -83,9 +83,14 @@ def get_regime_weights(regime: str, fng_score: int = None) -> Tuple[float, float
     return 0.70, 0.30
 
 
-def allocate(topup_amount_idr: float) -> Dict[str, float]:
+def allocate(topup_amount_idr: float, quant_target: Optional[str] = None) -> Dict[str, float]:
     if not isinstance(topup_amount_idr, (int, float)) or not math.isfinite(topup_amount_idr) or topup_amount_idr <= 0:
         return {"BTC": 0.0, "ETH": 0.0}
+    qt = str(quant_target or "").upper().strip()
+    if qt == "IDR_CASH":
+        return {}
+    if qt == "PAXG_IDR" and topup_amount_idr >= 25000.0:
+        return {"PAXG": round(float(topup_amount_idr), 2)}
     btc_w, eth_w = get_target_weights()
     return {
         "BTC": round(btc_w * topup_amount_idr, 2),

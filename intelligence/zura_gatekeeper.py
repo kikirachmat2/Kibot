@@ -243,6 +243,74 @@ def check_kibot_gate(max_age_sec: Optional[float] = None) -> Dict[str, Any]:
     return {"allowed": True, "reason_code": "ALLOWED", "reason": "Gate OK", "gate": data}
 
 
+def read_ceo_directives(max_age_sec: float = 86400.0, override_path: Optional[str] = None) -> Dict[str, Any]:
+    """Fail-open bounded consumer of Zura ceo_directives_live.json (kibot_gate.json remains hard fail-closed)."""
+    defaults: Dict[str, Any] = {
+        "active": False,
+        "risk_multiplier": 1.0,
+        "regime_bias": "NEUTRAL",
+        "freeze": False,
+        "max_auto_quant_mode": None,
+    }
+    candidates = [
+        override_path,
+        os.getenv("ZURA_CEO_DIRECTIVES_PATH"),
+        "/var/lib/lazarus-bus/zura-out/ceo_directives_live.json",
+        "/home/ubuntu/zura-core/data/ceo_directives_live.json",
+    ]
+    for path_str in candidates:
+        if not path_str or not Path(path_str).is_file():
+            continue
+        try:
+            doc = json.loads(Path(path_str).read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                return dict(defaults)
+            ts = float(doc.get("ts") or 0.0)
+            dirs = doc.get("directives") if isinstance(doc.get("directives"), dict) else {}
+            depts = doc.get("departments") if isinstance(doc.get("departments"), dict) else {}
+            merged: Dict[str, Any] = {}
+            for layer in (dirs.get("all"), dirs.get("kael"), dirs.get("kibot"), depts.get("kael")):
+                if not isinstance(layer, dict):
+                    continue
+                if isinstance(layer.get("config_patch"), dict):
+                    merged.update(layer)
+                    merged.update(layer["config_patch"])
+                else:
+                    merged.update(layer)
+            if not merged:
+                return dict(defaults)
+            ttl_h = max(1.0, min(72.0, float(merged.get("ttl_hours") or 24.0)))
+            eff_max_age = min(max_age_sec, ttl_h * 3600.0) if max_age_sec > 0 else ttl_h * 3600.0
+            if ts > 0 and (time.time() - ts) > eff_max_age:
+                return dict(defaults)
+
+            freeze = bool(merged.get("freeze") is True or str(merged.get("directive_type") or "").upper() == "FREEZE")
+            raw_bias = str(merged.get("regime_bias") or "NEUTRAL").upper()
+            regime_bias = raw_bias if raw_bias in ("DEFENSIVE", "NEUTRAL", "OPPORTUNISTIC") else "NEUTRAL"
+            if freeze:
+                risk_mult = 0.0
+            else:
+                try:
+                    raw_mult = float(merged.get("risk_multiplier", 1.0))
+                except (TypeError, ValueError):
+                    raw_mult = 1.0
+                risk_mult = max(0.25, min(1.0, raw_mult))
+                if regime_bias == "DEFENSIVE":
+                    risk_mult = min(risk_mult, 0.50)
+            raw_mode = str(merged.get("max_auto_quant_mode") or "").upper()
+            max_mode = raw_mode if raw_mode in ("SHADOW", "INFLOW_ONLY", "ROTATE_DEFENSIVE") else None
+            return {
+                "active": True,
+                "risk_multiplier": round(risk_mult, 4),
+                "regime_bias": regime_bias,
+                "freeze": freeze,
+                "max_auto_quant_mode": max_mode,
+            }
+        except Exception:
+            return dict(defaults)
+    return dict(defaults)
+
+
 def consult_zura_for_trade(
     pair: str,
     action: str,
