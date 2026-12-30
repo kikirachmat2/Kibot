@@ -204,3 +204,41 @@ def evaluate_loss_streak_and_weekly_limits(
         "consecutive_losses": consec,
         "weekly_pnl_pct": round(wpnl, 2),
     }
+
+
+def compute_dynamic_runner_stop(
+    entry_price: float,
+    highest_price: float,
+    atr_pct: float = 1.5,
+    maker_fee_rt: float = DEFAULT_MAKER_FEE_RT,
+) -> Optional[Dict[str, Any]]:
+    """3-Stage Dynamic Runner Stop: Stage 1 risk-free (+1.8%), Stage 2 Chandelier (+4%), Stage 3 Runner (+10%+)."""
+    entry = float(entry_price or 0.0)
+    peak = float(highest_price or 0.0)
+    if entry <= 0.0 or peak <= entry:
+        return None
+    peak_gain = (peak - entry) / entry
+    if peak_gain < 0.018:
+        return None
+
+    atr_dec = max(0.30, float(atr_pct or 1.5)) / 100.0
+    fee_safe_floor = entry * (1.0 + max(float(maker_fee_rt), DEFAULT_MAKER_TAKER_FEE_RT) + 0.004)
+
+    if peak_gain < 0.040:
+        stop = round(fee_safe_floor, 2)
+        stage = "STAGE1_RISK_FREE_LOCK"
+    elif peak_gain < 0.100:
+        offset = max(0.012, min(0.022, atr_dec * 1.6))
+        stop = round(max(entry * 1.022, peak * (1.0 - offset)), 2)
+        stage = "STAGE2_CHANDELIER_LOCK"
+    else:
+        offset = max(0.015, min(0.035, atr_dec * 1.5))
+        ratchet_floor = entry * (1.0 + peak_gain * 0.72)
+        stop = round(max(ratchet_floor, peak * (1.0 - offset)), 2)
+        stage = "STAGE3_RUNNER_TRAIL"
+
+    return {
+        "stop_price": stop,
+        "stage": stage,
+        "peak_gain_pct": round(peak_gain * 100.0, 2),
+    }

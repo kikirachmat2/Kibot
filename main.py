@@ -123,6 +123,7 @@ class KiBotV3Orchestrator:
             market_kb=self.market_kb,
             strategy_router=self.strategy_router,
         )
+        self._sat_lock = asyncio.Lock()
         self._last_balance_snapshot: Dict[str, float] = self._load_last_balance_snapshot()
 
         # Real-time price cache (60s TTL)
@@ -1790,14 +1791,15 @@ class KiBotV3Orchestrator:
                                 _bo3.replace(_btmp3, _pf3)
                         except Exception as exc3:
                             print(f"⚠️ component=kibot_main action=touch_portfolio_live_bus error={exc3!r} next_auto_action=retry_next_poll", flush=True)
-                        await asyncio.sleep(180)
+                        await asyncio.sleep(int(getattr(self.settings, "SATELLITE_LIVE_CYCLE_SEC", 60)))
                         continue
                     current_bal = await self.indodax_client.get_balance()
 
                 # Reconcile Satellite positions BEFORE event_detector so bot fills don't emit false manual alerts
                 if hasattr(self, "satellite") and getattr(self.settings, "SATELLITE_ENABLED", True):
                     try:
-                        sat_rec = await self.satellite.reconcile_positions()
+                        async with self._sat_lock:
+                            sat_rec = await self.satellite.reconcile_positions()
                         if sat_rec.get("trade_happened"):
                             self.event_detector.set_trade_happened(True)
                             if not self.paper_mode:
@@ -1943,6 +1945,22 @@ class KiBotV3Orchestrator:
                                     lines.append(str(s))
                             await self.reporter.send_message("\n".join(lines))
 
+                # Refresh Full-Indodax Market Knowledge Base BEFORE Satellite entry when stale (>= 60s)
+                if getattr(self, "market_kb", None) is not None:
+                    last_scan_ts = float(getattr(self, "_last_scanner_ts", 0.0) or 0.0)
+                    if (time.time() - last_scan_ts) >= float(getattr(self.settings, "SCANNER_REFRESH_SEC", 60)):
+                        try:
+                            gate_intel_scan = {}
+                            try:
+                                from intelligence.zura_gatekeeper import read_zura_gate
+                                gate_intel_scan = (read_zura_gate() or {}).get("indodax_intel") or {}
+                            except Exception:
+                                pass
+                            await self.market_kb.refresh_full_universe(self.indodax_client, gate_intel=gate_intel_scan)
+                            self._last_scanner_ts = time.time()
+                        except Exception as scan_err:
+                            print(f"⚠️ Market scanner refresh warning: {scan_err}", flush=True)
+
                 if hasattr(self, "satellite") and getattr(self.settings, "SATELLITE_ENABLED", True):
                     held_assets = list({a.upper() for a in self.portfolio.get_holdings().keys() if a.upper() != "IDR"} | {"BTC", "ETH", "USDT"})
                     prices_sat = self.get_current_prices(held_assets)
@@ -1976,15 +1994,16 @@ class KiBotV3Orchestrator:
                                 current_bal = await self.indodax_client.get_balance()
                         except Exception as _cf_err:
                             print(f"⚠️ Sleeve funding check warning: {_cf_err}", flush=True)
-                    await self.satellite.run_cycle(
-                        total_equity_idr=total_eq_sat,
-                        fng_score=fg_sat,
-                        core_deploy_callback=self._execute_topup_deployment,
-                        btc_24h_pct=float(uni_sat.get("btc_24h_pct") or 0.0),
-                        breadth_up_pct=float(uni_sat.get("breadth_up_pct") or 50.0),
-                        news_sentiment=news_sent,
-                        skip_reconcile=True,
-                    )
+                    async with self._sat_lock:
+                        await self.satellite.run_cycle(
+                            total_equity_idr=total_eq_sat,
+                            fng_score=fg_sat,
+                            core_deploy_callback=self._execute_topup_deployment,
+                            btc_24h_pct=float(uni_sat.get("btc_24h_pct") or 0.0),
+                            breadth_up_pct=float(uni_sat.get("breadth_up_pct") or 50.0),
+                            news_sentiment=news_sent,
+                            skip_reconcile=True,
+                        )
                     if not self.paper_mode:
                         current_bal = await self.indodax_client.get_balance()
 
@@ -2083,7 +2102,7 @@ class KiBotV3Orchestrator:
                             pass
                         self.last_poll_escalation_ts = now
 
-            await asyncio.sleep(180)
+            await asyncio.sleep(int(getattr(self.settings, "SATELLITE_LIVE_CYCLE_SEC", 60)))
 
     def get_health_status(self) -> Dict[str, Any]:
         """
@@ -2412,6 +2431,26 @@ class KiBotV3Orchestrator:
             print(f"🔄 Startup myTrades reconciler: {summary}", flush=True)
         return summary
 
+    async def fast_satellite_exit_loop(self):
+        """Fast 30s exit watchdog for open live satellite positions (trailing stop / 15m EMA9 / Hard SL)."""
+        interval = int(getattr(self.settings, "SATELLITE_FAST_EXIT_SEC", 30))
+        print(f"⚡ KiBot V3 Fast Satellite Exit Watchdog Active ({interval}s tick)...", flush=True)
+        while True:
+            try:
+                if not self.paper_mode and hasattr(self, "satellite") and getattr(self.settings, "SATELLITE_ENABLED", True) and not is_system_paused():
+                    with self.db.get_connection() as conn:
+                        open_cnt = conn.execute(
+                            "SELECT COUNT(*) FROM satellite_positions WHERE is_shadow = 0 AND status IN ('BUY_PENDING', 'TP_PENDING')"
+                        ).fetchone()[0]
+                    if int(open_cnt or 0) > 0:
+                        async with self._sat_lock:
+                            rec = await self.satellite.reconcile_positions()
+                        if rec.get("trade_happened"):
+                            self.event_detector.set_trade_happened(True)
+            except Exception as e:
+                print(f"⚠️ Fast satellite exit loop warning: {e}", flush=True)
+            await asyncio.sleep(interval)
+
     async def run(self):
         """Main asynchronous event loop executing daemon tasks."""
         print("🚀 KiBot V3 Orchestrator Starting...", flush=True)
@@ -2424,6 +2463,7 @@ class KiBotV3Orchestrator:
             asyncio.create_task(self.scheduler_loop()),
             asyncio.create_task(self.poll_balance_deltas_loop()),
             asyncio.create_task(self.limit_order_watchdog_loop()),
+            asyncio.create_task(self.fast_satellite_exit_loop()),
         ]
         if self.health_port:
             tasks.append(asyncio.create_task(self.run_health_server(self.health_host)))

@@ -61,6 +61,15 @@ class MarketKnowledgeBase:
         pullback_pct: float,
     ) -> List[str]:
         tags: List[str] = []
+        if tier != "BLOCKED_ILLIQUID":
+            if (
+                vol_idr >= 1_000_000_000.0
+                and spread_pct <= 0.45
+                and 3.5 <= change_24h_pct <= 28.0
+                and 0.55 <= rpos <= 0.96
+                and pullback_pct <= 12.0
+            ):
+                tags.append("EARLY_BREAKOUT_IGNITION")
         if tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP"):
             return tags
 

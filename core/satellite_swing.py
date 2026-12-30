@@ -25,10 +25,12 @@ from core.risk_shield import (
     compute_atr_position_scale,
     compute_atr_stop_loss,
     compute_chandelier_trailing_stop,
+    compute_dynamic_runner_stop,
     compute_mfe_trailing_stop,
     evaluate_correlation_guard,
     evaluate_loss_streak_and_weekly_limits,
 )
+from core.ta_confluence import evaluate_entry_confluence, evaluate_exit_momentum_signal
 from ingestion.indodax_client import IndodaxClient
 from intelligence.zura_gatekeeper import consult_zura_for_trade, read_zura_gate
 
@@ -471,10 +473,26 @@ class SatelliteSwingManager:
                         )
 
                     tp_oid = f"PAPER-TP-{pid}" if is_paper else None
+                    tranche_b_active = 0
+                    tranche_b_qty = 0.0
+                    sname_fill = str(pos.get("strategy_name") or "")
+                    is_runner_fill = sname_fill in ("EARLY_BREAKOUT_IGNITION", "RS_MOMENTUM_LEADER")
                     if not is_paper:
                         try:
-                            res = await self.client.place_sell_order(pair, tp_price, qty, order_type="LIMIT")
-                            tp_oid = str(res.get("orderId") or res.get("order_id") or "") or None
+                            if is_runner_fill and notional >= 25_000.0:
+                                q_inc = float(rule.get("quantity_increment") or 1e-8)
+                                ta_qty = IndodaxClient.snap_qty(qty * 0.50, q_inc)
+                                tb_qty = IndodaxClient.snap_qty(qty - ta_qty, q_inc)
+                                ta_price = IndodaxClient.snap_price(entry_p * 1.055, prec, round_down=False)
+                                if ta_qty > 0 and tb_qty > 0 and (ta_qty * ta_price) >= 10_000.0 and (tb_qty * entry_p) >= 10_000.0:
+                                    res = await self.client.place_sell_order(pair, ta_price, ta_qty, order_type="LIMIT")
+                                    tp_oid = str(res.get("orderId") or res.get("order_id") or "") or None
+                                    if tp_oid:
+                                        tranche_b_active = 1
+                                        tranche_b_qty = tb_qty
+                            if not tp_oid:
+                                res = await self.client.place_sell_order(pair, tp_price, qty, order_type="LIMIT")
+                                tp_oid = str(res.get("orderId") or res.get("order_id") or "") or None
                         except Exception:
                             tp_oid = None
 
@@ -483,10 +501,12 @@ class SatelliteSwingManager:
                             """
                             UPDATE satellite_positions
                             SET status = 'TP_PENDING', tp_order_id = ?, notional_idr = ?, buy_fee_idr = ?,
-                                total_cost_idr = ?, highest_price = ?, filled_at = ?, updated_at = CURRENT_TIMESTAMP
+                                total_cost_idr = ?, highest_price = ?, filled_at = ?,
+                                tp_tranche_b_active = ?, tp_tranche_b_qty = ?, tranche_b_peak_price = ?,
+                                updated_at = CURRENT_TIMESTAMP
                             WHERE id = ?
                             """,
-                            (tp_oid, notional, buy_fee, total_cost, max(entry_p, last_p), now_iso, pid),
+                            (tp_oid, notional, buy_fee, total_cost, max(entry_p, last_p), now_iso, tranche_b_active, tranche_b_qty, max(entry_p, last_p), pid),
                         )
                         conn.commit()
                     continue
@@ -550,6 +570,44 @@ class SatelliteSwingManager:
                         tp_filled = True
 
                 if tp_filled:
+                    # 2-Tranche Runner Transition: Tranche A (+5.5%) filled -> keep Tranche B uncapped runner
+                    if not is_shadow and int(pos.get("tp_tranche_b_active") or 0) == 1 and float(pos.get("tp_tranche_b_qty") or 0.0) > 0:
+                        tb_qty = float(pos["tp_tranche_b_qty"])
+                        full_qty = max(tb_qty, float(pos["qty"]))
+                        ta_qty = max(0.0, full_qty - tb_qty)
+                        ta_gross = round(ta_qty * exit_p, 2)
+                        ta_sell_fee = round(ta_gross * f_s, 2)
+                        ta_net_proceeds = round(ta_gross - ta_sell_fee, 2)
+                        ta_cost = round(float(pos["total_cost_idr"]) * (ta_qty / full_qty), 2)
+                        tb_cost = round(float(pos["total_cost_idr"]) - ta_cost, 2)
+                        ta_profit = round(ta_net_proceeds - ta_cost, 2)
+                        if self.portfolio is not None and ta_qty > 0:
+                            self.portfolio.record_trade(pair=pair.lower(), side="SELL", price=exit_p, amount=ta_qty, fee=ta_sell_fee, fee_asset="IDR", is_paper=is_paper, order_type="LIMIT")
+                        if ta_profit > 0:
+                            split_ratio = float(getattr(settings, "SATELLITE_CORE_PROFIT_SPLIT", 0.50))
+                            c_sp = round(ta_profit * split_ratio, 2)
+                            s_sp = round(ta_profit - c_sp, 2)
+                            self.add_dry_powder(ta_cost + s_sp)
+                            self._set_core_reinvest_pending_idr(self.get_core_reinvest_pending_idr() + c_sp)
+                        else:
+                            self.add_dry_powder(ta_net_proceeds)
+                        new_tp_oid = None
+                        outer_tp = IndodaxClient.snap_price(float(pos["entry_price"]) * 1.25, prec, round_down=False)
+                        if not is_paper:
+                            try:
+                                r_tb = await self.client.place_sell_order(pair, outer_tp, tb_qty, order_type="LIMIT")
+                                new_tp_oid = str(r_tb.get("orderId") or r_tb.get("order_id") or "") or None
+                            except Exception:
+                                new_tp_oid = None
+                        with self.db.get_connection() as conn:
+                            conn.execute(
+                                "UPDATE satellite_positions SET qty = ?, total_cost_idr = ?, tp_price = ?, tp_order_id = ?, tp_tranche_b_active = 0, tp_tranche_b_qty = 0.0, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                (tb_qty, tb_cost, outer_tp, new_tp_oid, pid),
+                            )
+                            conn.commit()
+                        trade_happened = True
+                        continue
+
                     closed_positions += 1
                     if not is_shadow:
                         trade_happened = True
@@ -788,7 +846,21 @@ class SatelliteSwingManager:
                     pass
                 mfe_stop = compute_mfe_trailing_stop(float(pos["entry_price"]), new_peak, atr_pct=pair_atr_pct)
                 chand_stop = compute_chandelier_trailing_stop(float(pos["entry_price"]), new_peak, atr_pct=pair_atr_pct)
-                trail_stop = max(mfe_stop, chand_stop) if (mfe_stop is not None and chand_stop is not None) else (mfe_stop if mfe_stop is not None else chand_stop)
+                dyn_res = compute_dynamic_runner_stop(float(pos["entry_price"]), new_peak, atr_pct=pair_atr_pct)
+                dyn_stop = float(dyn_res["stop_price"]) if dyn_res else None
+                stops = [s for s in (mfe_stop, chand_stop, dyn_stop) if s is not None]
+                trail_stop = max(stops) if stops else None
+
+                # Live 15m EMA(9) 2-bar break / Volume-Decay Exhaustion for profitable runners (>= +3.5%)
+                if trail_stop is None and not is_paper and not is_shadow and float(pos["entry_price"]) > 0 and last_p >= float(pos["entry_price"]) * 1.035:
+                    try:
+                        c15m = await asyncio.to_thread(fetch_indodax_ohlcv, pair, "15", 2)
+                        sig = evaluate_exit_momentum_signal(float(pos["entry_price"]), last_p, new_peak, c15m)
+                        if sig.get("should_exit"):
+                            trail_stop = last_p
+                            logger.info("component=exit_momentum pair=%s reason=%s price=%.2f", pair, sig.get("reason"), last_p)
+                    except Exception as exc:
+                        logger.debug(f"15m exit momentum check skipped for {pair}: {exc}")
                 if trail_stop is not None:
                     with self.db.get_connection() as conn:
                         conn.execute("UPDATE satellite_positions SET mfe_stop_price = ? WHERE id = ?", (trail_stop, pid))
@@ -1047,7 +1119,74 @@ class SatelliteSwingManager:
             }
 
             cand = None
-            if self.strategy_router:
+            pair_atr_scale = 1.0
+            if not self.paper_mode and self.strategy_router and hasattr(self.strategy_router, "pick_top_candidates"):
+                top_cands = self.strategy_router.pick_top_candidates(
+                    fng_score=fng_score,
+                    btc_24h_pct=btc_24h_pct,
+                    breadth_up_pct=breadth_up_pct,
+                    news_sentiment=news_sentiment,
+                    open_pairs=open_pairs,
+                    open_rung1_prices=open_rung1,
+                    limit=8,
+                )
+                btc_1h = []
+                try:
+                    btc_1h = await asyncio.to_thread(fetch_indodax_ohlcv, "btc_idr", "60", 7)
+                except Exception:
+                    btc_1h = []
+                confirmed_cands = []
+                for c_item in top_cands:
+                    prec = float(c_item.get("price_precision") or 1.0)
+                    try:
+                        walls = await asyncio.to_thread(fetch_orderbook_walls, c_item["pair"], 20, prec)
+                        c15 = await asyncio.to_thread(fetch_indodax_ohlcv, c_item["pair"], "15", 3)
+                        c1h = btc_1h if c_item["pair"].lower() == "btc_idr" else await asyncio.to_thread(fetch_indodax_ohlcv, c_item["pair"], "60", 7)
+                    except Exception as exc:
+                        logger.debug(f"Confluence fetch skipped for {c_item.get('pair')}: {exc}")
+                        continue
+                    conf = evaluate_entry_confluence(
+                        strategy_name=c_item.get("strategy_name", "DIP_MEAN_REVERSION"),
+                        pair=c_item["pair"],
+                        candles_15m=c15,
+                        candles_1h=c1h,
+                        spread_pct=float(walls.get("spread_pct") or 0.20),
+                        orderbook_walls=walls,
+                        tp_pct=float(c_item.get("tp_pct") or 0.045),
+                    )
+                    if not conf.get("passed"):
+                        logger.info("component=ta_confluence pair=%s strategy=%s veto=%s", c_item["pair"], c_item.get("strategy_name"), conf.get("veto_reason"))
+                        continue
+                    # Correlation guard
+                    if c_item["pair"].lower() != "btc_idr" and len(btc_1h) >= 24 and len(c1h) >= 24:
+                        btc_4h_ind = compute_indicators(resample_ohlcv(btc_1h, 14400))
+                        alt_corr = compute_pairwise_correlation([x["close"] for x in c1h], [x["close"] for x in btc_1h], window=24)
+                        corr_res = evaluate_correlation_guard(
+                            str(btc_4h_ind.get("trend") or "CHOP"),
+                            float(btc_4h_ind.get("rsi14") if btc_4h_ind.get("rsi14") is not None else 50.0),
+                            alt_corr,
+                            c_item["pair"],
+                        )
+                        if not corr_res.get("allowed", True):
+                            logger.info("Correlation guard blocked %s: %s", c_item["pair"], corr_res.get("reason"))
+                            continue
+                    c_item["confluence_score"] = float(conf.get("confluence_score") or 50.0)
+                    c_item["atr_scale"] = compute_atr_position_scale(float(conf.get("atr_pct_1h") or 1.2))
+                    if float(walls.get("bid_wall_price") or 0.0) > 0 and float(walls.get("suggested_bid_price") or 0.0) > 0:
+                        snapped = IndodaxClient.snap_price(float(walls["suggested_bid_price"]), prec, round_down=True)
+                        tickers_map = (summaries.get("tickers") if isinstance(summaries, dict) and isinstance(summaries.get("tickers"), dict) else summaries) or {}
+                        t_info = tickers_map.get(c_item["pair"].lower()) or tickers_map.get(c_item["pair"].lower().replace("_", "")) or {}
+                        best_ask = float(t_info.get("sell") or 0.0)
+                        if 0 < snapped <= c_item["limit_price"] * 1.005 and (best_ask <= 0.0 or snapped < best_ask):
+                            c_item["limit_price"] = snapped
+                            c_item["tp_price"] = IndodaxClient.snap_price(snapped * (1.0 + float(c_item.get("tp_pct") or 0.045)), prec, round_down=False)
+                            c_item["be_price"] = IndodaxClient.snap_price(snapped * (1.0 + float(c_item.get("be_pct") or 0.007)), prec, round_down=False)
+                    confirmed_cands.append(c_item)
+                if confirmed_cands:
+                    confirmed_cands.sort(key=lambda x: (x.get("confluence_score", 0.0), x.get("score", 0.0)), reverse=True)
+                    cand = confirmed_cands[0]
+                    pair_atr_scale = float(cand.get("atr_scale") or 1.0)
+            elif self.strategy_router:
                 cand = self.strategy_router.pick_best_entry(
                     fng_score=fng_score,
                     btc_24h_pct=btc_24h_pct,
@@ -1065,60 +1204,6 @@ class SatelliteSwingManager:
                 gate_mult = float(gate_data.get("risk_size_multiplier") if gate_data.get("risk_size_multiplier") is not None else 1.0)
                 if shield_mode == "CRITICAL_DEFENSE" or gate_mult <= 0.0:
                     cand = None
-
-            if cand and not self.paper_mode:
-                prec = float(cand.get("price_precision") or 1.0)
-                try:
-                    walls = await asyncio.to_thread(fetch_orderbook_walls, cand["pair"], 20, prec)
-                    if walls.get("sell_wall_blocking"):
-                        logger.info(f"Skipping {cand['pair']} due to sell wall blocking")
-                        cand = None
-                    elif float(walls.get("bid_wall_price") or 0.0) > 0 and float(walls.get("suggested_bid_price") or 0.0) > 0:
-                        snapped = IndodaxClient.snap_price(float(walls["suggested_bid_price"]), prec, round_down=True)
-                        tickers_map = (summaries.get("tickers") if isinstance(summaries, dict) and isinstance(summaries.get("tickers"), dict) else summaries) or {}
-                        t_info = tickers_map.get(cand["pair"].lower()) or tickers_map.get(cand["pair"].lower().replace("_", "")) or {}
-                        best_ask = float(t_info.get("sell") or 0.0)
-                        maker_ok = (best_ask <= 0.0) or (snapped < best_ask)
-                        if 0 < snapped <= cand["limit_price"] * 1.005 and maker_ok:
-                            cand["limit_price"] = snapped
-                            cand["tp_price"] = IndodaxClient.snap_price(snapped * (1.0 + float(cand.get("tp_pct") or 0.045)), prec, round_down=False)
-                            cand["be_price"] = IndodaxClient.snap_price(snapped * (1.0 + float(cand.get("be_pct") or 0.007)), prec, round_down=False)
-                except Exception as exc:
-                    logger.debug(f"Orderbook wall check skipped for {cand.get('pair')}: {exc}")
-
-            pair_atr_scale = 1.0
-            if cand and not self.paper_mode:
-                try:
-                    btc_1h = await asyncio.to_thread(fetch_indodax_ohlcv, "btc_idr", "60", 7)
-                    cand_1h = btc_1h if cand["pair"].lower() == "btc_idr" else await asyncio.to_thread(fetch_indodax_ohlcv, cand["pair"], "60", 7)
-                    if len(cand_1h) >= 20:
-                        cand_ind = compute_indicators(cand_1h)
-                        pair_atr_scale = compute_atr_position_scale(float(cand_ind.get("atr_pct") or 1.2))
-                    if cand["pair"].lower() != "btc_idr" and len(btc_1h) >= 24 and len(cand_1h) >= 24:
-                        btc_4h_ind = compute_indicators(resample_ohlcv(btc_1h, 14400))
-                        btc_closes = [c["close"] for c in btc_1h]
-                        cand_closes = [c["close"] for c in cand_1h]
-                        alt_corr = compute_pairwise_correlation(cand_closes, btc_closes, window=24)
-                        corr_res = evaluate_correlation_guard(
-                            str(btc_4h_ind.get("trend") or "CHOP"),
-                            float(btc_4h_ind.get("rsi14") if btc_4h_ind.get("rsi14") is not None else 50.0),
-                            alt_corr,
-                            cand["pair"],
-                        )
-                        if not corr_res.get("allowed", True):
-                            logger.info(f"Correlation guard blocked {cand['pair']}: {corr_res.get('reason')}")
-                            cand = None
-                        elif open_pairs and cand["pair"] not in open_pairs:
-                            for op in open_pairs:
-                                op_1h = await asyncio.to_thread(fetch_indodax_ohlcv, op, "60", 7)
-                                if len(op_1h) >= 24:
-                                    op_corr = compute_pairwise_correlation(cand_closes, [c["close"] for c in op_1h], window=24)
-                                    if op_corr >= 0.85:
-                                        logger.info(f"Simultaneous alt correlation guard blocked {cand['pair']} vs {op} (corr={op_corr:.2f})")
-                                        cand = None
-                                        break
-                except Exception as exc:
-                    logger.debug(f"ATR/correlation guard fallback for {cand.get('pair') if cand else 'none'}: {exc}")
 
             if cand:
                 from intelligence.zura_gatekeeper import read_ceo_directives

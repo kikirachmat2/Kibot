@@ -90,3 +90,15 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
 - **Next-Level Upgrade Proposal**:
   1. Add Indodax WebSocket ticker stream to cut REST polling latency.
   2. Add multi-pair correlation-weighted Kelly sizing once equity > Rp 1,000,000.
+
+## 2026-12-30 | Synchronized 7-Gate All-Coin Momentum, Multi-Timeframe TA Confluence & Fast Runner Exit Engine
+- **Files**: `core/ta_confluence.py`, `core/risk_shield.py`, `core/market_knowledge.py`, `core/strategy_router.py`, `core/satellite_swing.py`, `core/backtester.py`, `config/settings.py`, `main.py`, `tests/test_ta_confluence_and_runner.py`
+- **Root Cause & Logic Trace**: 15m scanner cadence (`900s`), `TIER1_BLUECHIP` narrow filter, single-target `+4.5%` TP cap, and `180s` exit polling missed fast Indodax breakout runners (`+15%..+50%`) and lacked synchronized `15m + 1H` TA/candle/OBI/fee-hurdle confirmation.
+- **Fix/Change**:
+  - Added `core/ta_confluence.py`: `15m + 1H` EMA/RSI/MACD/ATR/VolZ + candle body/wick (anti-shooting-star & anti-falling-knife) + OBI/sell-wall + exact Indodax `0.5322%`+spread net R:R >= 1.35 hurdle + 15m EMA(9) 2-bar & volume-decay exit signals.
+  - Added `EARLY_BREAKOUT_IGNITION` strategy + `pick_top_candidates(limit=8)` across all 434 Indodax coins + `60s` scanner cadence.
+  - Added `compute_dynamic_runner_stop` (Stage 1 risk-free at +1.8%, Stage 2 Chandelier +4%, Stage 3 runner trail +10%+ locking 72% of peak gain) + 2-tranche scaled exit (`>= Rp 25k`) + `30s` `fast_satellite_exit_loop()` guarded by `self._sat_lock`.
+- **Verification Proof**: `py_compile`, `check_secrets.py`, SG2 full `pytest`, `simulate_chaos_and_regimes.py`, `run_quant_backtest.py`, and 60s live verification.
+- **Next-Level Upgrade Proposal**:
+  1. Add Indodax WebSocket depth/trade stream for sub-second breakout ignition.
+  2. Add adaptive per-hour liquidity heat map to avoid thin Asian-night spread spikes.

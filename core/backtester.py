@@ -49,6 +49,16 @@ BUILTIN_QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
         "be_days": 7,
         "buy_ttl_hours": 6,
     },
+    "EARLY_BREAKOUT_IGNITION": {
+        "strategy_id": "EARLY_BREAKOUT_IGNITION",
+        "entry_discount_pct": 0.0015,
+        "tp_pct": 0.18,
+        "hard_sl_pct": 0.028,
+        "trail_trigger_pct": 0.020,
+        "trail_floor_pct": 0.010,
+        "be_days": 5,
+        "buy_ttl_hours": 2,
+    },
 }
 
 
@@ -66,6 +76,8 @@ def _entry_signal(strategy_id: str, ind: Dict[str, Any], spec: Optional[Dict[str
         return float(ind.get("ema21", 0.0)) > float(ind.get("ema50", 0.0)) and 38.0 <= rsi <= (rsi_cap or 52.0) and bool(ind.get("macd_turning_up"))
     if strategy_id == "RANGE_GRID_HARVESTER":
         return trend == "CHOP" and bb_b <= 0.15 and rsi <= (rsi_cap or 42.0)
+    if strategy_id == "EARLY_BREAKOUT_IGNITION":
+        return float(ind.get("close", 0.0)) > float(ind.get("ema9", 0.0)) > float(ind.get("ema21", 0.0)) and 50.0 <= rsi <= (rsi_cap or 74.0) and bool(ind.get("macd_turning_up")) and vz >= 1.0
     return rsi <= (rsi_cap or 38.0) and bb_b <= 0.25
 
 

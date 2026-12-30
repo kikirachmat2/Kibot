@@ -98,7 +98,9 @@ class Settings(BaseModel):
     # Profit-take reserve & full-Indodax scanner / sandbox settings
     PROFIT_TAKE_RESERVE_RELEASE_FNG: int = Field(default=45)
     PROFIT_TAKE_RESERVE_RELEASE_DROP_PCT: float = Field(default=-8.0)
-    SCANNER_REFRESH_SEC: int = Field(default=900)
+    SCANNER_REFRESH_SEC: int = Field(default=60)
+    SATELLITE_FAST_EXIT_SEC: int = Field(default=30)
+    SATELLITE_LIVE_CYCLE_SEC: int = Field(default=60)
     SANDBOX_MAX_CAPITAL_PCT: float = Field(default=0.05)
     SANDBOX_MIN_GROSS_TP_PCT: float = Field(default=0.035)
     SANDBOX_MIN_VOL_IDR: float = Field(default=2_000_000_000.0)
@@ -112,6 +114,7 @@ class Settings(BaseModel):
     AUTO_QUANT_MIN_ROTATION_IDR: float = Field(default=30000.0)
     SATELLITE_STRATEGY_CONFIG: dict = Field(default_factory=lambda: {
         "RS_MOMENTUM_LEADER": {"tp_pct": 0.075, "be_pct": 0.012, "be_days": 10, "buy_ttl_hours": 6},
+        "EARLY_BREAKOUT_IGNITION": {"tp_pct": 0.18, "be_pct": 0.011, "be_days": 5, "buy_ttl_hours": 2, "is_runner": True},
         "DIP_MEAN_REVERSION": {"tp_pct": 0.045, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
         "MOMENTUM_PULLBACK": {"tp_pct": 0.055, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},
         "RANGE_GRID_HARVESTER": {"tp_pct": 0.038, "be_pct": 0.007, "be_days": 14, "buy_ttl_hours": 6},

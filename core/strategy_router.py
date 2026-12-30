@@ -17,6 +17,7 @@ from ingestion.indodax_client import IndodaxClient
 
 BUILTIN_SATELLITE_STRATEGIES = (
     "RS_MOMENTUM_LEADER",
+    "EARLY_BREAKOUT_IGNITION",
     "DIP_MEAN_REVERSION",
     "MOMENTUM_PULLBACK",
     "RANGE_GRID_HARVESTER",
@@ -156,13 +157,13 @@ class StrategyRouter:
         regime = self.classify_regime(fng_score, btc_24h_pct, breadth_up_pct, news_sentiment)
         btc_w, eth_w = get_regime_weights(regime, fng_score)
         if regime == "EXTREME_FEAR":
-            base_order = ["RS_MOMENTUM_LEADER", "CAPITULATION_SNIPER"]
+            base_order = ["RS_MOMENTUM_LEADER", "CAPITULATION_SNIPER", "EARLY_BREAKOUT_IGNITION"]
         elif regime == "BEARISH":
-            base_order = ["RS_MOMENTUM_LEADER", "DIP_MEAN_REVERSION"]
+            base_order = ["RS_MOMENTUM_LEADER", "DIP_MEAN_REVERSION", "EARLY_BREAKOUT_IGNITION"]
         elif regime == "BULLISH_MOMENTUM":
-            base_order = ["RS_MOMENTUM_LEADER", "MOMENTUM_PULLBACK", "DIP_MEAN_REVERSION"]
+            base_order = ["RS_MOMENTUM_LEADER", "EARLY_BREAKOUT_IGNITION", "MOMENTUM_PULLBACK", "DIP_MEAN_REVERSION"]
         else:
-            base_order = ["RS_MOMENTUM_LEADER", "RANGE_GRID_HARVESTER", "DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK"]
+            base_order = ["RS_MOMENTUM_LEADER", "EARLY_BREAKOUT_IGNITION", "RANGE_GRID_HARVESTER", "DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK"]
 
         scores = self.get_strategy_scores()
         # Append matching LIVE_ELIGIBLE sandbox strategies
@@ -291,6 +292,16 @@ class StrategyRouter:
                 return None
             limit_raw = bid_p if bid_p > 0 else last_p * 0.999
             tp_pct, be_pct, be_days, buy_ttl_hours = 0.075, 0.012, 10, 6
+        elif strategy_name == "EARLY_BREAKOUT_IGNITION":
+            if tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP", "TIER3_WATCHLIST"):
+                return None
+            if vol_idr < 1_000_000_000.0 or spread > 0.45:
+                return None
+            rel_strength = chg24 - btc_24h_pct
+            if rel_strength < 2.5 or not (3.5 <= chg24 <= 28.0) or not (0.55 <= rpos <= 0.96) or pullback > 12.0:
+                return None
+            limit_raw = bid_p if bid_p > 0 else last_p * 0.9985
+            tp_pct, be_pct, be_days, buy_ttl_hours = 0.18, 0.011, 5, 2
         elif strategy_name == "DIP_MEAN_REVERSION":
             allowed_tiers = ("TIER1_BLUECHIP",) if (fng_score <= 35 or btc_24h_pct <= -4.0) else ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP")
             if not (0 <= fng_score <= 72) or tier not in allowed_tiers:
@@ -427,6 +438,64 @@ class StrategyRouter:
                 cands.sort(key=lambda x: x["score"], reverse=True)
                 return cands[0]
         return None
+
+    def pick_top_candidates(
+        self,
+        fng_score: int,
+        btc_24h_pct: float = 0.0,
+        breadth_up_pct: float = 50.0,
+        news_sentiment: str = "NEUTRAL",
+        open_pairs: Optional[set] = None,
+        open_rung1_prices: Optional[Dict[str, float]] = None,
+        limit: int = 8,
+    ) -> List[Dict[str, Any]]:
+        """Scans all liquid Indodax coins (>=Rp 500M vol, <=0.60% spread) and returns top deduplicated candidates."""
+        rotation_info = self.select_active_rotation(fng_score, btc_24h_pct, breadth_up_pct, news_sentiment)
+        open_p = open_pairs or set()
+        rung1 = open_rung1_prices or {}
+
+        with self.db.get_connection() as conn:
+            all_coins = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT * FROM indodax_coin_knowledge
+                    WHERE is_maintenance = 0 AND is_stablecoin = 0 AND consecutive_losses < 3
+                      AND vol_24h_idr >= 500000000 AND spread_pct <= 0.60
+                    ORDER BY vol_24h_idr DESC
+                    """
+                ).fetchall()
+            ]
+            sb_map = {}
+            for sr in conn.execute("SELECT strategy_id, spec_json FROM strategy_sandbox WHERE status = 'LIVE_ELIGIBLE'").fetchall():
+                try:
+                    sb_map[sr["strategy_id"]] = json.loads(sr["spec_json"])
+                except Exception:
+                    pass
+
+        gate_data = self._read_gate_safe()
+        best_by_pair: Dict[str, Dict[str, Any]] = {}
+        for sname in rotation_info["satellite_rotation"]:
+            spec_ov = sb_map.get(sname)
+            for coin in all_coins:
+                scored = self._score_coin_for_strategy(
+                    strategy_name=sname,
+                    coin=coin,
+                    fng_score=fng_score,
+                    btc_24h_pct=btc_24h_pct,
+                    open_pairs=open_p,
+                    open_rung1_prices=rung1,
+                    spec_override=spec_ov,
+                    gate_data=gate_data,
+                )
+                if scored:
+                    scored["regime"] = rotation_info["regime"]
+                    p = scored["pair"]
+                    if p not in best_by_pair or scored["score"] > best_by_pair[p]["score"]:
+                        best_by_pair[p] = scored
+
+        ranked = sorted(best_by_pair.values(), key=lambda x: x["score"], reverse=True)
+        return ranked[:max(1, int(limit))]
 
     # ------------------------------------------------------------------
     # Zura Experimental Strategy Sandbox (Safety Gate + Shadow Trial)
