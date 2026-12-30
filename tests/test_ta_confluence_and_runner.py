@@ -55,7 +55,8 @@ def test_candle_structure_and_entry_confluence():
 
     # Blow-off shooting star -> VETO
     c15_star = _make_trend_candles(40, start=1000.0, step=4.0, vol_last=500.0)
-    c15_star[-1] = {"ts": 1798099999, "open": 1150.0, "close": 1152.0, "low": 1148.0, "high": 1220.0, "volume": 500.0}
+    prev_c = c15_star[-2]["close"]
+    c15_star[-1] = {"ts": 1798099999, "open": prev_c, "close": prev_c + 1.0, "low": prev_c - 1.0, "high": prev_c + 50.0, "volume": 500.0}
     res_star = evaluate_entry_confluence("EARLY_BREAKOUT_IGNITION", "STAR_IDR", c15_star, c1h, spread_pct=0.20, tp_pct=0.18)
     assert res_star["passed"] is False
     assert res_star["veto_reason"] == "BLOWOFF_SHOOTING_STAR"
@@ -87,8 +88,8 @@ def test_dynamic_runner_stop_and_exit_momentum():
     # 15m EMA(9) 2-bar break exit (>= 35 bars for MACD(12,26,9))
     c15_break = _make_trend_candles(45, start=1000.0, step=6.0, vol_last=200.0)
     for k in (-4, -3, -2, -1):
-        c15_break[k]["close"] = c15_break[k - 1]["close"] - 35.0
-    sig = evaluate_exit_momentum_signal(1000.0, c15_break[-1]["close"], 1150.0, c15_break)
+        c15_break[k]["close"] = c15_break[k - 1]["close"] - 25.0
+    sig = evaluate_exit_momentum_signal(900.0, c15_break[-1]["close"], 1150.0, c15_break)
     assert sig["should_exit"] is True
     assert sig["reason"] == "EMA9_2BAR_MOMENTUM_BREAK"
 
