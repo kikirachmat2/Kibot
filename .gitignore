@@ -21,3 +21,4 @@ data/momentum_backtest_results.json
 
 *.bak*
 data/quant_backtest_latest.json
+data/kibot_quant_learning.json
