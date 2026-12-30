@@ -8,6 +8,7 @@ Runs weekly on VPS without Antigravity/Mac/Colab:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sqlite3
@@ -37,7 +38,22 @@ def load_auto_quant_champion(db=None, max_age_sec: float = 172800.0) -> Dict[str
                 doc = parsed
         except Exception:
             doc = {}
-    if not doc and OUT_JSON.is_file():
+    allow_disk_fallback = True
+    if db is not None and getattr(db, "db_path", None):
+        try:
+            db_res = Path(str(db.db_path)).resolve()
+            out_res = Path(OUT_JSON).resolve()
+            default_out_res = (BASE_DIR / "data" / "auto_quant_champion.json").resolve()
+            if (
+                out_res == default_out_res
+                and db_res != DB_PATH.resolve()
+                and db_res.parent != BASE_DIR.resolve()
+                and db_res.parent != (BASE_DIR / "data").resolve()
+            ):
+                allow_disk_fallback = False
+        except Exception:
+            pass
+    if not doc and allow_disk_fallback and OUT_JSON.is_file():
         try:
             parsed = json.loads(OUT_JSON.read_text(encoding="utf-8"))
             if isinstance(parsed, dict) and parsed.get("champion"):
@@ -124,6 +140,23 @@ def _to_pair(sym: str) -> str:
 
 
 def run_tournament() -> Dict[str, Any]:
+    OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = OUT_JSON.parent / ".auto_quant.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            cached = load_auto_quant_champion(None, max_age_sec=3600.0)
+            if cached:
+                return cached
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            return _run_tournament_locked()
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def _run_tournament_locked() -> Dict[str, Any]:
     t0 = time.time()
     now = int(time.time())
     start = now - 730 * 86400

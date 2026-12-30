@@ -8,9 +8,10 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from config.fees import IDR_BUY_FEES, IDR_SELL_FEES
+from config.fees import IDR_BUY_FEES, IDR_SELL_FEES, ROUNDTRIP_MAKER_MAKER_PCT
 from config.settings import settings
 from core.allocator import get_regime_weights
+from core.quant_learner import KiBotQuantLearner
 from ingestion.indodax_client import IndodaxClient
 
 
@@ -243,15 +244,29 @@ class StrategyRouter:
 
         if gate_data is None:
             gate_data = self._read_gate_safe()
+        if str(gate_data.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE":
+            return None
+
+        core_defensive_mult = 1.0
         try:
             from core.auto_quant_lab import load_auto_quant_champion
             aq_d = load_auto_quant_champion(self.db)
             if aq_d.get("live_target") == "IDR_CASH":
-                return None
+                core_defensive_mult = 0.75
         except Exception:
             pass
-        if str(gate_data.get("drawdown_shield_mode") or "") == "CRITICAL_DEFENSE":
+
+        learning = KiBotQuantLearner.load_cached(self.db)
+        cr = learning.get("crypto_regime") or {}
+        if str(cr.get("zone") or "") == "RISK_OFF" and float(cr.get("score") or 50.0) < 20.0:
+            if pair != "PAXG_IDR" and strategy_name != "CAPITULATION_SNIPER":
+                return None
+
+        # Liquidity deterioration guard (exit-strategies skill)
+        min_liq_vol = 500_000_000.0 if pair == "PAXG_IDR" else 1_000_000_000.0
+        if vol_idr < min_liq_vol or spread > 0.60:
             return None
+
         sym = str(coin.get("base_asset") or pair.split("_")[0]).upper()
         if sym not in ("BTC", "PAXG") and gate_data.get("allow_altcoins") is False:
             return None
@@ -329,12 +344,18 @@ class StrategyRouter:
         if limit_price <= 0:
             return None
 
+        # Fee-positive TP floor: >= max(2.5%, 3x maker RT fee + spread)
+        min_tp_floor = max(0.025, 3.0 * (ROUNDTRIP_MAKER_MAKER_PCT / 100.0) + (max(0.0, spread) / 100.0))
+        tp_pct = max(tp_pct, round(min_tp_floor, 4))
+
         tp_price = IndodaxClient.snap_price(limit_price * (1.0 + tp_pct), prec, round_down=False)
         be_price = IndodaxClient.snap_price(limit_price * (1.0 + be_pct), prec, round_down=False)
         hist_wr = float(coin.get("historical_win_rate") or 0.5)
         watchlist_boost = {str(x).upper() for x in (gate_data.get("coin_watchlist_boost") or [])}
         boost_bonus = 15.0 if sym in watchlist_boost else 0.0
-        rank_score = (vol_idr / 1e9) * 0.4 + pullback * 2.0 + hist_wr * 20.0 - spread * 10.0 + boost_bonus
+        pair_bonus = float((learning.get("pair_adjustments") or {}).get(pair, 0.0))
+        strat_bonus = float((learning.get("strategy_adjustments") or {}).get(strategy_name, 0.0))
+        rank_score = (vol_idr / 1e9) * 0.4 + pullback * 2.0 + hist_wr * 20.0 - spread * 10.0 + boost_bonus + pair_bonus + strat_bonus
         return {
             "pair": pair,
             "asset": str(coin.get("base_asset") or pair.split("_")[0]),
@@ -346,6 +367,7 @@ class StrategyRouter:
             "be_pct": be_pct,
             "be_days": be_days,
             "buy_ttl_hours": buy_ttl_hours,
+            "core_defensive_mult": core_defensive_mult,
             "price_precision": prec,
             "quantity_increment": float(coin.get("quantity_increment") or 1e-8),
             "trade_min_base_currency": float(coin.get("trade_min_base_currency") or 10000.0),
@@ -531,8 +553,14 @@ class StrategyRouter:
             net_roi = float(row["shadow_net_roi_pct"] or 0.0)
             if trades < min_trades:
                 return "SHADOW_TRIAL"
+            stuck_bags = conn.execute(
+                "SELECT COUNT(*) FROM satellite_positions WHERE is_shadow = 1 AND strategy_name = ? AND status = 'TP_PENDING'",
+                (strategy_id,),
+            ).fetchone()[0]
+            if int(stuck_bags or 0) >= 2:
+                return "SHADOW_TRIAL"
             wr = wins / trades if trades > 0 else 0.0
-            if net_roi > 0.0 and wr >= 0.50:
+            if net_roi > 0.0 and wr >= 0.55:
                 if strategy_id in approved:
                     new_status = "LIVE_ELIGIBLE"
                     conn.execute(

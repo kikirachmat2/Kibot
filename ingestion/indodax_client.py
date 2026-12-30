@@ -50,8 +50,32 @@ class IndodaxClient:
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
                 "Accept": "application/json",
             }
-            self._session = aiohttp.ClientSession(timeout=self.timeout, headers=headers)
+            connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
+            self._session = aiohttp.ClientSession(timeout=self.timeout, headers=headers, connector=connector)
         return self._session
+
+    async def _public_get_json(self, url: str, max_retries: int = 2) -> Any:
+        backoffs = (0.5, 1.5)
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            try:
+                session = await self._get_session()
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        return await resp.json()
+                    if resp.status in (429, 500, 502, 503, 504) and attempt < max_retries:
+                        await asyncio.sleep(backoffs[min(attempt, len(backoffs) - 1)])
+                        continue
+                    resp.raise_for_status()
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                if attempt < max_retries:
+                    await asyncio.sleep(backoffs[min(attempt, len(backoffs) - 1)])
+                    continue
+                raise
+        if last_exc:
+            raise last_exc
+        return {}
 
     async def close(self):
         if self._session and not self._session.closed:
@@ -363,6 +387,8 @@ class IndodaxClient:
         """
         if not self.api_key or not self.api_secret:
             raise ValueError("API credentials missing for trade execution")
+        if float(price or 0.0) <= 0 or float(amount_asset or 0.0) <= 0:
+            raise ValueError(f"Invalid BUY order parameters: price={price}, amount={amount_asset}")
 
         pair_clean = pair.lower().replace("_", "")
         otype = order_type.upper()
@@ -398,6 +424,8 @@ class IndodaxClient:
         """
         if not self.api_key or not self.api_secret:
             raise ValueError("API credentials missing for trade execution")
+        if float(price or 0.0) <= 0 or float(amount_asset or 0.0) <= 0:
+            raise ValueError(f"Invalid SELL order parameters: price={price}, amount={amount_asset}")
 
         pair_clean = pair.lower().replace("_", "")
         params = {

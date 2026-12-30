@@ -73,3 +73,20 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
 - **Fix/Change**: Fixed missing-asset price cache, added `git_sha` & `active_ceo_directive` & `paxg_qty` to `portfolio_live.json`, fixed `'CLOSED_SL'` visibility, exempted `PAXG` from altcoin block, revived 5 built-in strategies across 4 regimes (with bear `TIER1_BLUECHIP` guard + micro-equity Rung 2 skip), raised MFE floor to Maker-Taker + 0.50% (`1.0322%`), parsed actual `api_res` fills on live SL/MFE sells, added atomic `auto_quant_lab` writer + `load_auto_quant_champion()` (DB preferring root `kibot_v3.db`) + `07:05 WIB` schedule, added fail-open clamped `read_ceo_directives()`, upgraded Core partial profit-take to trailing-peak + Maker `LIMIT` (2h TTL), added `AUTO_QUANT_EXEC_MODE="INFLOW_ONLY"` default + guarded `ROTATE_DEFENSIVE` (7d cooldown, F&G<25 panic-sell block, max 50%, min Rp 30k, Maker LIMIT).
 - **Verification Proof**: `py_compile`, full `pytest` **85/85 passed** (`8.00s`), `simulate_chaos_and_regimes.py` **10/10 PASS**, `simulate_5_strategies.py` PASS, `scripts/check_secrets.py` clean. 3.7y offline OOS benchmark (`1,358` daily bars BTC/ETH, `0.6322%` RT cost): Pure 70/30 B&H `ROI=+217.5% MaxDD=-51.78% Sharpe=0.96` vs Defensive EMA20/50 7d-CD `ROI=+212.51% MaxDD=-31.53% Sharpe=1.13` (kept `INFLOW_ONLY` default for Rp 195k micro-capital).
 - **Next-Level Upgrade Proposal**: Flip `AUTO_QUANT_EXEC_MODE=ROTATE_DEFENSIVE` once equity exceeds Rp 500k–1M so EMA20/50 defensive rotation cuts MaxDD (-20.25 pp) with low whipsaw.
+
+## 2026-12-30 | KiBot Trading-Skills Learner, Capital Unblock & Web-Server Hardening
+- **Files**: `core/auto_quant_lab.py`, `core/risk_shield.py`, `core/quant_learner.py`, `core/strategy_router.py`, `core/satellite_swing.py`, `ingestion/indodax_client.py`, `main.py`, `tests/test_quant_learner_and_webserver.py`
+- **Root Cause & Logic Trace**:
+  1. `load_auto_quant_champion()` leaked live `data/auto_quant_champion.json` (`live_target: IDR_CASH`) into isolated temp-DB tests (causing 8 pytest failures) and `strategy_router.py` hard-blocked all 5 Satellite strategies during `IDR_CASH`.
+  2. `satellite_swing.py` skipped Hard SL & Time-Stop on shadow positions (`is_shadow=1`), leaving 16 underwater shadow bags open and fabricating 100% WR.
+  3. `main.py` bound `/health` to public `0.0.0.0:8789` without security headers/rate limiting and omitted learner/sandbox telemetry from `portfolio_live.json`.
+- **Fix/Change**:
+  - Isolated `load_auto_quant_champion()` from disk fallback on temp DBs + added `fcntl.flock` to `run_tournament()`.
+  - Added `core/quant_learner.py` (`compute_crypto_regime_composite` 6-component score + Bayesian shrinkage learner + auto-demotion of underperforming `LIVE_ELIGIBLE` strategies).
+  - Embedded `exit-strategies` (ATR-adaptive SL on live+shadow, Chandelier trailing stop, 7d shadow / 4d-10d live time-stops, liquidity & 3x maker-fee TP floor) and `risk-management` (VaR/CVaR, weekly loss limits, 3/5/7 loss-streak scaling).
+  - Unblocked Satellite micro-swing during `IDR_CASH` with `0.75x` defensive multiplier and profit-aware Extreme Fear sleeve carve-out.
+  - Hardened `main.py` `/health` + `/ready` (`127.0.0.1`, security headers, 30 req/60s rate limit, optional `HEALTH_AUTH_TOKEN`, cached `_git_sha`).
+- **Verification Proof**: `py_compile` + `check_secrets.py` PASS; full SG2 `pytest`, `simulate_chaos_and_regimes.py`, `run_quant_backtest.py`, and 60s live verification run on deploy.
+- **Next-Level Upgrade Proposal**:
+  1. Add Indodax WebSocket ticker stream to cut REST polling latency.
+  2. Add multi-pair correlation-weighted Kelly sizing once equity > Rp 1,000,000.

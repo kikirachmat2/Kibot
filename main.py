@@ -73,7 +73,7 @@ class KiBotV3Orchestrator:
         chat_id: Optional[str] = None,
         indodax_client: Optional[IndodaxClient] = None,
         health_port: Optional[int] = None,
-        health_host: str = "0.0.0.0",
+        health_host: str = "127.0.0.1",
         settings_override: Optional[Any] = None,
     ):
         self.db_path = db_path
@@ -102,13 +102,16 @@ class KiBotV3Orchestrator:
         self.market_kb = None
         self.strategy_router = None
         self.kpi_tracker = None
+        self.quant_learner = None
         try:
             from core.market_knowledge import MarketKnowledgeBase
             from core.strategy_router import StrategyRouter
             from core.kpi_tracker import KPITracker
+            from core.quant_learner import KiBotQuantLearner
             self.market_kb = MarketKnowledgeBase(self.db)
             self.strategy_router = StrategyRouter(self.db, self.market_kb, self.settings)
             self.kpi_tracker = KPITracker(self.db, self.portfolio, self.market_kb, self.strategy_router)
+            self.quant_learner = KiBotQuantLearner(self.db)
         except Exception as init_err:
             print(f"⚠️ Optional quant/satellite init warning: {init_err}", flush=True)
         self.satellite = SatelliteSwingManager(
@@ -237,6 +240,59 @@ class KiBotV3Orchestrator:
                 payload["quant_champion"] = quant_champ
             if ceo_dir.get("active"):
                 payload["active_ceo_directive"] = ceo_dir
+            try:
+                with self.db.get_connection() as _conn:
+                    _awaiting_rows = _conn.execute(
+                        "SELECT strategy_id, shadow_trades, shadow_wins, shadow_net_roi_pct, spec_json FROM strategy_sandbox WHERE status = 'AWAITING_ZURA_APPROVAL' ORDER BY shadow_net_roi_pct DESC LIMIT 5"
+                    ).fetchall()
+                    _awaiting = []
+                    for _ar in _awaiting_rows:
+                        _sl_cnt = _conn.execute(
+                            "SELECT COUNT(*) FROM satellite_positions WHERE is_shadow = 1 AND strategy_name = ? AND status = 'CLOSED_SL'",
+                            (_ar["strategy_id"],),
+                        ).fetchone()[0]
+                        _awaiting.append({
+                            "strategy_id": _ar["strategy_id"],
+                            "shadow_trades": int(_ar["shadow_trades"] or 0),
+                            "shadow_wins": int(_ar["shadow_wins"] or 0),
+                            "shadow_net_roi_pct": float(_ar["shadow_net_roi_pct"] or 0.0),
+                            "shadow_sl_count": int(_sl_cnt or 0),
+                            "spec_json": _ar["spec_json"],
+                        })
+                    _sh_rows = _conn.execute(
+                        "SELECT strategy_name, COUNT(*) AS cnt, SUM(CASE WHEN status LIKE 'CLOSED%' THEN 1 ELSE 0 END) AS closed_cnt FROM satellite_positions WHERE is_shadow = 1 GROUP BY strategy_name LIMIT 12"
+                    ).fetchall()
+                    _demoted = [
+                        str(_dr[0]) for _dr in _conn.execute("SELECT strategy_id FROM strategy_sandbox WHERE status = 'LIVE_DEMOTED'").fetchall()
+                    ]
+                    _mh = _conn.execute("SELECT MAX(total_equity_idr) FROM portfolio_snapshots").fetchone()
+                    _max_eq = max(total_eq, float((_mh[0] if _mh and _mh[0] is not None else 0.0) or 0.0))
+                    _live_closed = _conn.execute(
+                        "SELECT COUNT(*), SUM(CASE WHEN COALESCE(net_profit_idr, 0) > 0 THEN 1 ELSE 0 END) FROM satellite_positions WHERE is_shadow = 0 AND status LIKE 'CLOSED%'"
+                    ).fetchone()
+                    _lc_cnt = int((_live_closed[0] if _live_closed else 0) or 0)
+                    _lw_cnt = int((_live_closed[1] if _live_closed else 0) or 0)
+                payload["awaiting_approval_strategies"] = _awaiting
+                payload["shadow_summary"] = [dict(_sr) for _sr in _sh_rows]
+                payload["demoted_live_strategies"] = _demoted
+                payload["max_historical_equity_idr"] = round(_max_eq, 2)
+                payload["closed_live_trades"] = _lc_cnt
+                payload["live_win_rate_pct"] = round((_lw_cnt / _lc_cnt) * 100.0, 2) if _lc_cnt > 0 else 0.0
+                payload["consecutive_losses"] = int(float(self.db.get_state("sat_consecutive_losses") or 0.0))
+                if hasattr(self, "satellite"):
+                    payload["satellite_dry_powder_idr"] = round(self.satellite.get_dry_powder_idr(), 2)
+                    payload["satellite_open_notional_idr"] = round(self.satellite.get_open_notional_idr(), 2)
+                _ql_raw = self.db.get_state("kibot_quant_learning")
+                if _ql_raw:
+                    _ql = _bj.loads(_ql_raw) if isinstance(_ql_raw, str) else _ql_raw
+                    if isinstance(_ql, dict):
+                        _cr = _ql.get("crypto_regime") or {}
+                        if _cr:
+                            payload["crypto_regime"] = {"score": _cr.get("score"), "zone": _cr.get("zone"), "posture": _cr.get("posture")}
+                        if _ql.get("risk_metrics"):
+                            payload["risk_metrics"] = _ql["risk_metrics"]
+            except Exception:
+                pass
             _bfd, _btmp = _bt.mkstemp(dir=_bus_dir, prefix="port_", suffix=".tmp")
             with _bo.fdopen(_bfd, "w", encoding="utf-8") as _bf:
                 _bj.dump(payload, _bf, indent=2)
@@ -1959,7 +2015,26 @@ class KiBotV3Orchestrator:
                 self.consecutive_poll_failures = 0
                 self.first_poll_failure_ts = None
 
-                # Persist KiBot KPI Snapshot (write kpi_history row on boot and every 6h)
+                # Persist KiBot KPI Snapshot & run Closed-Loop Quant Learner
+                if getattr(self, "quant_learner", None) is not None:
+                    try:
+                        now_ql = time.time()
+                        last_ql_ts = float(getattr(self, "_last_quant_learn_ts", 0.0) or 0.0)
+                        if (now_ql - last_ql_ts) >= 1800.0:
+                            _macro_ql = {}
+                            try:
+                                from intelligence.zura_gatekeeper import read_zura_gate
+                                _macro_ql = (read_zura_gate() or {}).get("macro_snapshot") or {}
+                            except Exception:
+                                pass
+                            self.quant_learner.evaluate_and_learn(
+                                fng_score=self.fetch_fear_and_greed_score(),
+                                macro_snapshot=_macro_ql,
+                            )
+                            self._last_quant_learn_ts = now_ql
+                    except Exception as ql_err:
+                        print(f"⚠️ Quant learner warning: {ql_err}", flush=True)
+
                 if getattr(self, "kpi_tracker", None) is not None:
                     try:
                         now_kpi = time.time()
@@ -2023,21 +2098,7 @@ class KiBotV3Orchestrator:
         now = time.time()
         uptime = round(now - self.start_time, 1)
 
-        # 1. Check Git commit hash
-        commit_hash = "unknown"
-        try:
-            import subprocess
-            res = subprocess.run(
-                ["git", "rev-parse", "--short", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                cwd=os.path.dirname(os.path.abspath(__file__))
-            )
-            if res.returncode == 0:
-                commit_hash = res.stdout.strip()
-        except Exception as init_err:
-            print(f"⚠️ Optional quant/satellite init warning: {init_err}", flush=True)
+        commit_hash = getattr(self, "_git_sha", "") or "unknown"
 
         # 2. Check Disk Space (Task 7)
         import shutil
@@ -2072,6 +2133,14 @@ class KiBotV3Orchestrator:
             status = "DEGRADED"
             issues.append(f"Last balance poll was {int(now - self.last_poll_ts)}s ago")
 
+        _ql_doc = {}
+        try:
+            _ql_raw = self.db.get_state("kibot_quant_learning")
+            if _ql_raw:
+                _ql_doc = json.loads(_ql_raw) if isinstance(_ql_raw, str) else _ql_raw
+        except Exception:
+            _ql_doc = {}
+
         return {
             "status": status,
             "mode": "PAPER" if self.paper_mode else "LIVE",
@@ -2084,29 +2153,76 @@ class KiBotV3Orchestrator:
             "consecutive_telegram_failures": self.consecutive_telegram_failures,
             "consecutive_scheduler_failures": self.consecutive_scheduler_failures,
             "commit_hash": commit_hash,
+            "satellite_dry_powder_idr": round(self.satellite.get_dry_powder_idr(), 2) if hasattr(self, "satellite") else 0.0,
+            "crypto_regime": (_ql_doc.get("crypto_regime") or {}).get("zone") if isinstance(_ql_doc, dict) else None,
+            "crypto_regime_score": (_ql_doc.get("crypto_regime") or {}).get("score") if isinstance(_ql_doc, dict) else None,
+            "risk_metrics": _ql_doc.get("risk_metrics") if isinstance(_ql_doc, dict) else None,
             "disk": disk_info,
             "issues": issues,
             "timestamp": now,
         }
 
-    async def run_health_server(self, host: str = "0.0.0.0"):
-        """Runs lightweight aiohttp HTTP server exposing /health endpoint."""
-        if not self.health_port:
-            return
-
+    def _build_health_app(self):
         from aiohttp import web
+        import hmac
+
+        rate_buckets: Dict[str, list] = {}
+        auth_token = os.getenv("HEALTH_AUTH_TOKEN", "").strip()
+
+        @web.middleware
+        async def security_middleware(request, handler):
+            peer_ip = request.remote or "unknown"
+            now_m = time.time()
+            hits = [t for t in rate_buckets.get(peer_ip, []) if (now_m - t) < 60.0]
+            if len(hits) >= 30:
+                resp = web.json_response({"error": "rate_limited"}, status=429)
+            else:
+                hits.append(now_m)
+                rate_buckets[peer_ip] = hits
+                if auth_token:
+                    hdr_tok = request.headers.get("X-Health-Token", "").strip()
+                    auth_hdr = request.headers.get("Authorization", "").strip()
+                    bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                    supplied = hdr_tok or bearer_tok
+                    if not supplied or not hmac.compare_digest(supplied, auth_token):
+                        resp = web.json_response({"error": "unauthorized"}, status=401)
+                    else:
+                        resp = await handler(request)
+                else:
+                    resp = await handler(request)
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+            resp.headers["X-Frame-Options"] = "DENY"
+            resp.headers["Cache-Control"] = "no-store"
+            resp.headers["Referrer-Policy"] = "no-referrer"
+            resp.headers["X-Robots-Tag"] = "noindex"
+            return resp
 
         async def handle_health(request):
             health_data = self.get_health_status()
             status_code = 200 if health_data["status"] == "HEALTHY" else 503
             return web.json_response(health_data, status=status_code)
 
-        app = web.Application()
+        async def handle_ready(request):
+            return web.json_response({"ready": True, "mode": "PAPER" if self.paper_mode else "LIVE"}, status=200)
+
+        app = web.Application(middlewares=[security_middleware], client_max_size=16384)
         app.router.add_get("/health", handle_health)
+        app.router.add_get("/ready", handle_ready)
+        return app
+
+    async def run_health_server(self, host: str = "127.0.0.1"):
+        """Runs lightweight aiohttp HTTP server exposing /health and /ready endpoints."""
+        if not self.health_port:
+            return
+
+        from aiohttp import web
+
+        app = self._build_health_app()
         runner = web.AppRunner(app)
         await runner.setup()
-        site = web.TCPSite(runner, self.health_host, self.health_port)
-        print(f"🩺 KiBot V3 Health HTTP Server active on http://{self.health_host}:{self.health_port}/health", flush=True)
+        bind_host = self.health_host or host
+        site = web.TCPSite(runner, bind_host, self.health_port)
+        print(f"🩺 KiBot V3 Health HTTP Server active on http://{bind_host}:{self.health_port}/health", flush=True)
         await site.start()
 
         # Keep runner alive
@@ -2329,7 +2445,7 @@ if __name__ == "__main__":
     if str(chat) in ["1346696386", "1007204855"]:
         chat = "-5329037538"
     h_port = int(os.getenv("HEALTH_PORT", "8789"))
-    h_host = os.getenv("HEALTH_HOST", "0.0.0.0")
+    h_host = os.getenv("HEALTH_HOST", "127.0.0.1")
 
 
     bot = KiBotV3Orchestrator(

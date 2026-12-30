@@ -23,8 +23,11 @@ from core.quant_indicators import (
 )
 from core.risk_shield import (
     compute_atr_position_scale,
+    compute_atr_stop_loss,
+    compute_chandelier_trailing_stop,
     compute_mfe_trailing_stop,
     evaluate_correlation_guard,
+    evaluate_loss_streak_and_weekly_limits,
 )
 from ingestion.indodax_client import IndodaxClient
 from intelligence.zura_gatekeeper import consult_zura_for_trade, read_zura_gate
@@ -160,13 +163,25 @@ class SatelliteSwingManager:
             daily_pnl = round(float((row[0] if row else 0.0) or 0.0), 2)
 
         daily_limit = -abs(round(total_equity_idr * float(getattr(self.settings, "SATELLITE_DAILY_LOSS_LIMIT_PCT", 0.02)), 2))
+        week_cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        with self.db.get_connection() as conn:
+            wrow = conn.execute(
+                "SELECT COALESCE(SUM(net_profit_idr), 0.0) FROM satellite_positions WHERE is_shadow = 0 AND closed_at >= ?",
+                (week_cutoff_iso,),
+            ).fetchone()
+            weekly_pnl = round(float((wrow[0] if wrow else 0.0) or 0.0), 2)
+        weekly_pnl_pct = round((weekly_pnl / total_equity_idr * 100.0) if total_equity_idr > 0 else 0.0, 2)
+        streak_res = evaluate_loss_streak_and_weekly_limits(consec, weekly_pnl_pct)
+
         if now_ts < cooldown_until:
-            return {"allowed": False, "reason": "CONSECUTIVE_LOSS_COOLDOWN", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+            return {"allowed": False, "size_mult": 0.0, "reason": "CONSECUTIVE_LOSS_COOLDOWN", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+        if not streak_res.get("allowed", True):
+            return {"allowed": False, "size_mult": 0.0, "reason": streak_res.get("reason", "RISK_LIMIT_HALT"), "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
         if total_equity_idr > 0 and daily_pnl <= daily_limit:
-            return {"allowed": False, "reason": f"DAILY_LOSS_LIMIT_HIT ({daily_pnl:.0f} <= {daily_limit:.0f})", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+            return {"allowed": False, "size_mult": 0.0, "reason": f"DAILY_LOSS_LIMIT_HIT ({daily_pnl:.0f} <= {daily_limit:.0f})", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
         if total_equity_idr > 0 and open_notional >= max_exp:
-            return {"allowed": False, "reason": f"MAX_20PCT_EXPOSURE_REACHED ({open_notional:.0f} >= {max_exp:.0f})", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
-        return {"allowed": True, "reason": "OK", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+            return {"allowed": False, "size_mult": 0.0, "reason": f"MAX_20PCT_EXPOSURE_REACHED ({open_notional:.0f} >= {max_exp:.0f})", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
+        return {"allowed": True, "size_mult": float(streak_res.get("size_mult", 1.0)), "reason": "OK", "open_notional_idr": open_notional, "daily_pnl_idr": daily_pnl, "consecutive_losses": consec}
 
     async def ensure_trading_sleeve_funded(
         self,
@@ -229,6 +244,20 @@ class SatelliteSwingManager:
             return {"status": "CARVEOUT_DISABLED"}
         if total_equity_idr < 120_000.0 or btc_24h_pct <= -4.0 or btc_price <= 0:
             return {"status": "CARVEOUT_GUARD_SKIP"}
+        if int(fng_score or 50) < 25:
+            avg_btc_cost = 0.0
+            try:
+                with self.db.get_connection() as conn:
+                    r_cost = conn.execute(
+                        "SELECT SUM(price * amount) / NULLIF(SUM(amount), 0) FROM transactions WHERE UPPER(pair) = 'BTC_IDR' AND side = 'BUY'"
+                    ).fetchone()
+                    if r_cost and r_cost[0] is not None:
+                        avg_btc_cost = float(r_cost[0])
+            except Exception:
+                avg_btc_cost = 0.0
+            in_profit = (avg_btc_cost > 0.0 and btc_price >= avg_btc_cost * 1.02)
+            if not (in_profit or btc_24h_pct >= 0.0):
+                return {"status": "CARVEOUT_PANIC_SELL_BLOCKED"}
         now_ts = datetime.now(timezone.utc).timestamp()
         if (now_ts - self._get_float_state("sat_last_carveout_ts", 0.0)) < 86400.0:
             return {"status": "CARVEOUT_COOLDOWN"}
@@ -604,12 +633,50 @@ class SatelliteSwingManager:
                         conn.commit()
                     continue
 
-                # Hard Stop-Loss (-3.2% BTC/ETH, -3.0% alts) with Anti-Wick Confirmation (live only)
-                if not is_shadow:
-                    sl_pct = float(getattr(self.settings, "SATELLITE_HARD_SL_PCT", 0.032))
-                    if pair not in ("BTC_IDR", "ETH_IDR"):
-                        sl_pct = min(sl_pct, 0.030)
-                    sl_price = float(pos["entry_price"]) * (1.0 - sl_pct)
+                # Hard Stop-Loss (ATR-adaptive, capped at -3.2% BTC/ETH, -3.0% alts) for BOTH Live and Shadow
+                pair_atr_pct = 1.5
+                try:
+                    with self.db.get_connection() as conn:
+                        krow = conn.execute("SELECT range_24h_pct FROM indodax_coin_knowledge WHERE UPPER(pair) = UPPER(?)", (pair,)).fetchone()
+                        if krow and krow[0] is not None:
+                            pair_atr_pct = max(0.5, min(4.0, float(krow[0]) / 4.0))
+                except Exception:
+                    pass
+                sl_cap = float(getattr(self.settings, "SATELLITE_HARD_SL_PCT", 0.032))
+                if pair not in ("BTC_IDR", "ETH_IDR"):
+                    sl_cap = min(sl_cap, 0.030)
+                sl_price = compute_atr_stop_loss(float(pos["entry_price"]), pair_atr_pct, multiplier=2.0, min_sl_pct=0.022, max_sl_pct=sl_cap)
+                if is_shadow:
+                    if 0 < last_p <= sl_price:
+                        closed_positions += 1
+                        qty = float(pos["qty"])
+                        total_cost = float(pos["total_cost_idr"])
+                        sl_exit_p = IndodaxClient.snap_price(min(sl_price, last_p), prec, round_down=True)
+                        gross = round(qty * sl_exit_p, 2)
+                        sell_fee = round(gross * (IDR_SELL_FEES.taker_pct / 100.0), 2)
+                        net_proceeds = round(gross - sell_fee, 2)
+                        net_profit = round(net_proceeds - total_cost, 2)
+                        sname = str(pos.get("strategy_name") or "")
+                        with self.db.get_connection() as conn:
+                            sb = conn.execute("SELECT shadow_trades, shadow_wins, shadow_net_profit_idr FROM strategy_sandbox WHERE strategy_id = ?", (sname,)).fetchone()
+                            if sb:
+                                st_n = int(sb["shadow_trades"] or 0) + 1
+                                sw_n = int(sb["shadow_wins"] or 0) + (1 if net_profit > 0 else 0)
+                                sp_n = round(float(sb["shadow_net_profit_idr"] or 0.0) + net_profit, 2)
+                                sroi = round((sp_n / max(1.0, total_cost * st_n)) * 100.0, 2)
+                                conn.execute(
+                                    "UPDATE strategy_sandbox SET shadow_trades = ?, shadow_wins = ?, shadow_net_profit_idr = ?, shadow_net_roi_pct = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                                    (st_n, sw_n, sp_n, sroi, sname),
+                                )
+                            conn.execute(
+                                "UPDATE satellite_positions SET status = 'CLOSED_SL', exit_price = ?, sell_fee_idr = ?, net_proceeds_idr = ?, net_profit_idr = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                (sl_exit_p, sell_fee, net_proceeds, net_profit, now_iso, pid),
+                            )
+                            conn.commit()
+                        if self.strategy_router:
+                            self.strategy_router.evaluate_shadow_graduation(sname)
+                        continue
+                else:
                     breach_key = f"sat_sl_breach_{pid}"
                     if 0 < last_p <= sl_price:
                         breaches = int(self._get_float_state(breach_key, 0.0)) + 1
@@ -663,6 +730,19 @@ class SatelliteSwingManager:
                                     cd_h = float(getattr(self.settings, "SATELLITE_LOSS_COOLDOWN_HOURS", 12))
                                     self._set_float_state("sat_loss_cooldown_until", datetime.now(timezone.utc).timestamp() + cd_h * 3600.0)
                                 self._set_float_state(breach_key, 0)
+                                sname = str(pos.get("strategy_name") or "")
+                                with self.db.get_connection() as conn:
+                                    sb = conn.execute("SELECT live_trades, live_wins, live_net_profit_idr FROM strategy_sandbox WHERE strategy_id = ?", (sname,)).fetchone()
+                                    if sb:
+                                        conn.execute(
+                                            "UPDATE strategy_sandbox SET live_trades = ?, live_wins = ?, live_net_profit_idr = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                                            (int(sb["live_trades"] or 0) + 1, int(sb["live_wins"] or 0), round(float(sb["live_net_profit_idr"] or 0.0) + net_profit, 2), sname),
+                                        )
+                                    conn.execute(
+                                        "UPDATE satellite_positions SET status = 'CLOSED_SL', exit_price = ?, sell_fee_idr = ?, net_proceeds_idr = ?, net_profit_idr = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                        (sl_exit_p, sell_fee, net_proceeds, net_profit, now_iso, pid),
+                                    )
+                                    conn.commit()
                                 if self.portfolio is not None:
                                     self.portfolio.record_trade(
                                         pair=pair.lower(),
@@ -674,12 +754,6 @@ class SatelliteSwingManager:
                                         is_paper=is_paper,
                                         order_type="MARKET",
                                     )
-                                with self.db.get_connection() as conn:
-                                    conn.execute(
-                                        "UPDATE satellite_positions SET status = 'CLOSED_SL', exit_price = ?, sell_fee_idr = ?, net_proceeds_idr = ?, net_profit_idr = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                                        (sl_exit_p, sell_fee, net_proceeds, net_profit, now_iso, pid),
-                                    )
-                                    conn.commit()
                                 if self.reporter and getattr(self.reporter, "bot_token", None):
                                     try:
                                         await self.reporter.send_message(
@@ -712,7 +786,9 @@ class SatelliteSwingManager:
                             pair_atr_pct = max(0.5, min(4.0, float(krow[0]) / 4.0))
                 except Exception:
                     pass
-                trail_stop = compute_mfe_trailing_stop(float(pos["entry_price"]), new_peak, atr_pct=pair_atr_pct)
+                mfe_stop = compute_mfe_trailing_stop(float(pos["entry_price"]), new_peak, atr_pct=pair_atr_pct)
+                chand_stop = compute_chandelier_trailing_stop(float(pos["entry_price"]), new_peak, atr_pct=pair_atr_pct)
+                trail_stop = max(mfe_stop, chand_stop) if (mfe_stop is not None and chand_stop is not None) else (mfe_stop if mfe_stop is not None else chand_stop)
                 if trail_stop is not None:
                     with self.db.get_connection() as conn:
                         conn.execute("UPDATE satellite_positions SET mfe_stop_price = ? WHERE id = ?", (trail_stop, pid))
@@ -810,7 +886,46 @@ class SatelliteSwingManager:
                                 conn.commit()
                             continue
 
-                # Day-14 Fee-Positive Breakeven Ratchet
+                # Time-Based Dead-Capital Exit (exit-strategies skill)
+                if pos.get("filled_at"):
+                    try:
+                        f_dt = datetime.fromisoformat(str(pos["filled_at"]).replace("Z", "+00:00"))
+                        if f_dt.tzinfo is None:
+                            f_dt = f_dt.replace(tzinfo=timezone.utc)
+                    except Exception:
+                        f_dt = now_dt
+                    held_hours = (now_dt - f_dt).total_seconds() / 3600.0
+                    if is_shadow and held_hours >= 168.0 and 0 < last_p <= float(pos["be_price"]):
+                        closed_positions += 1
+                        qty = float(pos["qty"])
+                        total_cost = float(pos["total_cost_idr"])
+                        ts_exit_p = IndodaxClient.snap_price(last_p, prec, round_down=True)
+                        gross = round(qty * ts_exit_p, 2)
+                        sell_fee = round(gross * (IDR_SELL_FEES.taker_pct / 100.0), 2)
+                        net_proceeds = round(gross - sell_fee, 2)
+                        net_profit = round(net_proceeds - total_cost, 2)
+                        sname = str(pos.get("strategy_name") or "")
+                        with self.db.get_connection() as conn:
+                            sb = conn.execute("SELECT shadow_trades, shadow_wins, shadow_net_profit_idr FROM strategy_sandbox WHERE strategy_id = ?", (sname,)).fetchone()
+                            if sb:
+                                st_n = int(sb["shadow_trades"] or 0) + 1
+                                sw_n = int(sb["shadow_wins"] or 0) + (1 if net_profit > 0 else 0)
+                                sp_n = round(float(sb["shadow_net_profit_idr"] or 0.0) + net_profit, 2)
+                                sroi = round((sp_n / max(1.0, total_cost * st_n)) * 100.0, 2)
+                                conn.execute(
+                                    "UPDATE strategy_sandbox SET shadow_trades = ?, shadow_wins = ?, shadow_net_profit_idr = ?, shadow_net_roi_pct = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+                                    (st_n, sw_n, sp_n, sroi, sname),
+                                )
+                            conn.execute(
+                                "UPDATE satellite_positions SET status = 'CLOSED_TIME_STOP', exit_price = ?, sell_fee_idr = ?, net_proceeds_idr = ?, net_profit_idr = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                (ts_exit_p, sell_fee, net_proceeds, net_profit, now_iso, pid),
+                            )
+                            conn.commit()
+                        if self.strategy_router:
+                            self.strategy_router.evaluate_shadow_graduation(sname)
+                        continue
+
+                # Day-4 Early Profit-Capture Ratchet & Day-7/14 Fee-Positive Breakeven Ratchet
                 if int(pos.get("be_ratcheted") or 0) == 0 and pos.get("filled_at"):
                     try:
                         f_dt = datetime.fromisoformat(str(pos["filled_at"]).replace("Z", "+00:00"))
@@ -819,8 +934,10 @@ class SatelliteSwingManager:
                     except Exception:
                         f_dt = now_dt
                     be_days = int(pos.get("be_days") or getattr(settings, "SATELLITE_BE_DAYS", 14))
-                    if (now_dt - f_dt).total_seconds() >= be_days * 86400:
-                        be_price = float(pos["be_price"])
+                    held_hours = (now_dt - f_dt).total_seconds() / 3600.0
+                    be_price = float(pos["be_price"])
+                    early_capture = (held_hours >= 96.0 and best_bid >= be_price)
+                    if early_capture or (now_dt - f_dt).total_seconds() >= be_days * 86400:
                         new_tp = be_price
                         ratchet_ok = True
                         if not is_paper and tp_oid:
@@ -1014,7 +1131,9 @@ class SatelliteSwingManager:
                     cand = None
                 else:
                     directive_mult = float(ceo_dir.get("risk_multiplier", 1.0))
-                    effective_mult = min(gate_mult, pair_atr_scale, directive_mult)
+                    streak_mult = float(cb.get("size_mult", 1.0))
+                    core_def_mult = float(cand.get("core_defensive_mult", 1.0))
+                    effective_mult = min(gate_mult, pair_atr_scale, directive_mult, streak_mult, core_def_mult)
                     base_budget = slot_budget
                     if cand.get("is_sandbox") and float(cand.get("max_capital_pct") or 0.0) > 0:
                         base_budget = min(slot_budget, total_equity_idr * float(cand["max_capital_pct"]))
