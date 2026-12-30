@@ -63,7 +63,7 @@ def test_candle_structure_and_entry_confluence():
 
     # Falling knife dip -> VETO
     c15_knife = _make_trend_candles(40, start=1500.0, step=-10.0, vol_last=300.0)
-    res_knife = evaluate_entry_confluence("DIP_MEAN_REVERSION", "DIP_IDR", c15_knife, c1h, spread_pct=0.20, tp_pct=0.045)
+    res_knife = evaluate_entry_confluence("DIP_MEAN_REVERSION", "DIP_IDR", c15_knife, c1h, spread_pct=0.20, tp_pct=0.065)
     assert res_knife["passed"] is False
     assert res_knife["veto_reason"] == "FALLING_KNIFE_NO_REVERSAL"
 
