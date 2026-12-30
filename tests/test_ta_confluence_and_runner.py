@@ -18,9 +18,10 @@ def _make_trend_candles(n: int = 40, start: float = 1000.0, step: float = 8.0, v
     candles = []
     p = start
     for i in range(n):
+        delta = (-step * 0.45) if (i % 4 == 2) else step
         o = p
-        c = p + step
-        h = max(o, c) + abs(step) * 0.3
+        c = p + delta
+        h = max(o, c) + abs(step) * 0.25
         l = min(o, c) - abs(step) * 0.2
         v = vol_last if i >= n - 2 else 100.0
         candles.append({"ts": 1798000000 + i * 900, "open": o, "high": h, "low": l, "close": c, "volume": v})
@@ -82,9 +83,9 @@ def test_dynamic_runner_stop_and_exit_momentum():
     assert s3 is not None and s3["stage"] == "STAGE3_RUNNER_TRAIL" and s3["stop_price"] >= 1252.0
 
     # 15m EMA(9) 2-bar break exit
-    c15_break = _make_trend_candles(30, start=1000.0, step=5.0, vol_last=200.0)
-    c15_break[-2]["close"] = c15_break[-3]["close"] - 40.0
-    c15_break[-1]["close"] = c15_break[-2]["close"] - 40.0
+    c15_break = _make_trend_candles(30, start=1000.0, step=6.0, vol_last=200.0)
+    for k in (-4, -3, -2, -1):
+        c15_break[k]["close"] = c15_break[k - 1]["close"] - 12.0
     sig = evaluate_exit_momentum_signal(1000.0, c15_break[-1]["close"], 1150.0, c15_break)
     assert sig["should_exit"] is True
     assert sig["reason"] == "EMA9_2BAR_MOMENTUM_BREAK"
