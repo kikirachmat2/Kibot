@@ -26,6 +26,15 @@ _MEAN_REV_STRATEGIES = frozenset({
 })
 
 
+def _classify_strategy_family(strategy_name: str) -> str:
+    sname = str(strategy_name or "DIP_MEAN_REVERSION").upper()
+    if sname in _MOMENTUM_STRATEGIES or any(k in sname for k in ("MOMENTUM", "BREAKOUT", "LEADER", "SURGE", "TREND")):
+        return "MOMENTUM"
+    if sname == "RANGE_GRID_HARVESTER" or "GRID" in sname or "RANGE" in sname:
+        return "RANGE"
+    return "MEAN_REVERSION"
+
+
 def analyze_candle_structure(candles: List[Dict[str, float]]) -> Dict[str, Any]:
     """Analyzes recent candle body/wick price action, volume ratios, and EMA(9) 2-bar breakdown."""
     if not candles or len(candles) < 3:
@@ -117,7 +126,8 @@ def evaluate_entry_confluence(
     ema21_1h = float(ind_1h.get("ema21") or 0.0)
     dist_ema21_1h_pct = ((close_1h - ema21_1h) / ema21_1h * 100.0) if ema21_1h > 0 else 0.0
 
-    # 1. Exact Indodax PRO Fee + Spread Net R:R Hurdle
+    # 1. Exact Indodax PRO Fee + Spread Net R:R Hurdle (split by strategy family)
+    family = _classify_strategy_family(sname)
     urgent_rt = (IDR_BUY_FEES.maker_pct + IDR_SELL_FEES.taker_pct) / 100.0  # 0.005322
     spread_dec = max(0.0, float(spread_pct or 0.0)) / 100.0
     total_friction = urgent_rt + spread_dec
@@ -127,17 +137,19 @@ def evaluate_entry_confluence(
     net_risk = sl_pct + total_friction
     net_rr = (net_reward / net_risk) if net_risk > 0 else 0.0
 
-    if float(tp_pct) < max(0.030, 4.0 * total_friction) or net_rr < 1.35:
+    min_tp_req = max(0.045, 4.5 * total_friction) if family == "MOMENTUM" else max(0.032, 4.0 * total_friction)
+    min_rr_req = 1.35 if family == "MOMENTUM" else 1.00
+    if float(tp_pct) < min_tp_req or net_rr < min_rr_req:
         return {
             "passed": False,
             "veto_reason": "FEE_RR_HURDLE_FAILED",
             "confluence_score": 0.0,
             "is_runner": sname in ("EARLY_BREAKOUT_IGNITION", "RS_MOMENTUM_LEADER"),
             "net_rr": round(net_rr, 2),
-            "reasons": [f"tp={tp_pct:.3f}, friction={total_friction:.4f}, net_rr={net_rr:.2f} < 1.35"],
+            "reasons": [f"tp={tp_pct:.3f}, friction={total_friction:.4f}, net_rr={net_rr:.2f} < {min_rr_req:.2f}"],
         }
 
-    # 2. Orderbook OBI & Sell-Wall Gate
+    # 2. Orderbook OBI & Sell-Wall Gate (enforced across ALL strategies including sandbox)
     obi_val = 0.0
     if isinstance(orderbook_walls, dict) and orderbook_walls:
         if orderbook_walls.get("sell_wall_blocking"):
@@ -149,13 +161,14 @@ def evaluate_entry_confluence(
                 "reasons": ["Indodax orderbook sell wall blocking"],
             }
         obi_val = float(orderbook_walls.get("obi") or 0.0)
-        if sname in _MOMENTUM_STRATEGIES and obi_val < -0.25:
+        obi_floor = -0.20 if family == "MOMENTUM" else -0.45
+        if obi_val < obi_floor:
             return {
                 "passed": False,
                 "veto_reason": "NEGATIVE_OBI_SELL_PRESSURE",
                 "confluence_score": 0.0,
                 "is_runner": sname in ("EARLY_BREAKOUT_IGNITION", "RS_MOMENTUM_LEADER"),
-                "reasons": [f"Negative OBI {obi_val:.2f} < -0.25"],
+                "reasons": [f"Negative OBI {obi_val:.2f} < {obi_floor:.2f}"],
             }
 
     rsi14_15m = float(ind_15m.get("rsi14") or 50.0)
@@ -176,8 +189,8 @@ def evaluate_entry_confluence(
             "reasons": [msg],
         }
 
-    # 3. Strategy-Specific TA + Candle Confirmation
-    if sname in _MOMENTUM_STRATEGIES:
+    # 3. Strategy-Family TA + Candle Confirmation (zero bypass for sandbox)
+    if family == "MOMENTUM":
         if dist_ema21_1h_pct > 18.0:
             return _veto("OVEREXTENDED_ABOVE_1H_EMA21", f"1H dist_ema21={dist_ema21_1h_pct:.1f}% > 18%")
         if rsi14_15m > 78.0:
@@ -191,12 +204,12 @@ def evaluate_entry_confluence(
         if sname == "EARLY_BREAKOUT_IGNITION":
             if not (vol_z_15m >= 0.8 or struct_15m["vol_ratio_5_20"] >= 1.30 or vol_z_1h >= 0.8):
                 return _veto("NO_VOLUME_SURGE", f"vol_z_15m={vol_z_15m:.2f}, vol_ratio={struct_15m['vol_ratio_5_20']:.2f}")
-    elif sname in _MEAN_REV_STRATEGIES:
+    elif family == "MEAN_REVERSION":
         if rsi14_15m > 45.0:
             return _veto("FALLING_KNIFE_NO_REVERSAL", f"15m RSI={rsi14_15m:.1f} > 45 for dip/capitulation")
         if not (macd_up_15m or struct_15m["is_bullish_absorption"] or struct_15m["higher_lows"]):
             return _veto("FALLING_KNIFE_NO_REVERSAL", "No bullish absorption, higher-low, or MACD turn on 15m")
-    elif sname == "RANGE_GRID_HARVESTER":
+    elif family == "RANGE":
         if str(ind_1h.get("trend") or "CHOP") == "DOWNTREND" and not macd_up_15m:
             return _veto("RANGE_BREAKDOWN_DOWNTREND", "1H downtrend without 15m MACD turn")
 

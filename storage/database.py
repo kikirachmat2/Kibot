@@ -62,6 +62,7 @@ class Database:
                 ("be_days", "INTEGER NOT NULL DEFAULT 14"),
                 ("highest_price", "REAL NOT NULL DEFAULT 0.0"),
                 ("mfe_stop_price", "REAL NOT NULL DEFAULT 0.0"),
+                ("confluence_score", "REAL NOT NULL DEFAULT 60.0"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in cols:

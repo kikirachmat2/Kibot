@@ -150,3 +150,60 @@ def test_2tranche_runner_split_on_fill(tmp_path):
         assert row["tp_order_id"] == "TP-A-1"
 
     asyncio.run(_run())
+
+
+def test_sandbox_obi_veto_split_rr_and_unfilled_auto_cancel(tmp_path):
+    c15 = _make_trend_candles(40, start=1000.0, step=4.0, vol_last=500.0)
+    c1h = _make_trend_candles(40, start=950.0, step=3.0, vol_last=400.0)
+
+    # 1. Sandbox momentum strategy must NOT bypass OBI gate
+    res_sb = evaluate_entry_confluence(
+        "ZURA_ETH_MOMENTUM_REBOUND", "SOL_IDR", c15, c1h,
+        spread_pct=0.05, orderbook_walls={"sell_wall_blocking": False, "obi": -0.33}, tp_pct=0.048,
+    )
+    assert res_sb["passed"] is False
+    assert res_sb["veto_reason"] == "NEGATIVE_OBI_SELL_PRESSURE"
+
+    # 2. Split R:R allows DIP_MEAN_REVERSION (4.5%) & RANGE_GRID_HARVESTER (3.8%)
+    c15_dip = _make_trend_candles(40, start=1500.0, step=-8.0, vol_last=300.0)
+    c15_dip[-1]["close"] = c15_dip[-2]["close"] + 15.0
+    c15_dip[-1]["open"] = c15_dip[-2]["close"] - 2.0
+    res_dip = evaluate_entry_confluence("DIP_MEAN_REVERSION", "STRK_IDR", c15_dip, c1h, spread_pct=0.24, tp_pct=0.045)
+    assert res_dip["passed"] is True
+
+    # 3. EARLY_BREAKOUT_IGNITION demoted from live rotation
+    db = Database(str(tmp_path / "rot.db"))
+    kb = MarketKnowledgeBase(db)
+    router = StrategyRouter(db, kb)
+    rot = router.select_active_rotation(50, 0.5, 55.0)
+    assert "EARLY_BREAKOUT_IGNITION" not in rot["satellite_rotation"]
+
+    # 4. Unfilled BUY_PENDING auto-cancels on CANCELLED_RAN_AWAY (+2% away after 15m)
+    async def _run_cancel():
+        mock_client = MagicMock()
+        mock_client.get_summaries = AsyncMock(return_value={"tickers": {"hype_idr": {"last": "1230000", "buy": "1229000", "sell": "1231000"}}})
+        mock_client.get_pair_rules = AsyncMock(return_value={"hypeidr": {"price_precision": 1.0, "quantity_increment": 1e-4}})
+        mock_client.get_order_status = AsyncMock(return_value={"status": "OPEN", "executedQty": "0"})
+        mock_client.cancel_order = AsyncMock(return_value=True)
+        mgr = SatelliteSwingManager(db, MagicMock(), mock_client, paper_mode=False, market_kb=kb, strategy_router=router)
+        from datetime import datetime, timedelta, timezone
+        old_ts = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+        with db.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO satellite_positions (
+                    pair, asset, status, is_paper, buy_order_id, entry_price, qty,
+                    notional_idr, buy_fee_idr, total_cost_idr, tp_price, be_price,
+                    strategy_name, is_shadow, created_at
+                ) VALUES ('HYPE_IDR', 'HYPE', 'BUY_PENDING', 0, 'ORD-HYPE', 1200000.0, 0.02, 24000.0, 26.6, 24026.6, 1254000.0, 1208400.0, 'DIP_MEAN_REVERSION', 0, ?)
+                """,
+                (old_ts,),
+            )
+            conn.commit()
+        res = await mgr.reconcile_positions()
+        assert res["expired_buys"] == 1
+        assert mgr.get_dry_powder_idr() == 24026.6
+        st = db.get_connection().execute("SELECT status FROM satellite_positions WHERE buy_order_id='ORD-HYPE'").fetchone()[0]
+        assert st == "CANCELLED_RAN_AWAY"
+
+    asyncio.run(_run_cancel())

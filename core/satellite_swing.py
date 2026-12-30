@@ -511,6 +511,63 @@ class SatelliteSwingManager:
                         conn.commit()
                     continue
 
+                # Smart Unfilled BUY_PENDING Auto-Cancel (Rules A & B: >= 15 min, executedQty == 0)
+                if not is_shadow and not is_paper and buy_oid and pos.get("created_at"):
+                    try:
+                        c_dt = datetime.fromisoformat(str(pos["created_at"]).replace("Z", "+00:00"))
+                        if c_dt.tzinfo is None:
+                            c_dt = c_dt.replace(tzinfo=timezone.utc)
+                        age_min = (now_dt - c_dt).total_seconds() / 60.0
+                    except Exception:
+                        age_min = 0.0
+                    if age_min >= 15.0:
+                        try:
+                            st_chk = await self.client.get_order_status(pair, str(buy_oid))
+                            st_u = str(st_chk.get("status") or "").upper()
+                            exec_q = float(st_chk.get("executedQty") or st_chk.get("executed_quantity") or 0.0)
+                        except Exception:
+                            st_u, exec_q = "UNKNOWN", -1.0
+                        if st_u not in ("FILLED", "CLOSED", "UNKNOWN") and exec_q == 0.0:
+                            cancel_reason = None
+                            if last_p >= float(pos["entry_price"]) * 1.020:
+                                cancel_reason = "CANCELLED_RAN_AWAY"
+                            else:
+                                try:
+                                    walls_chk = await asyncio.to_thread(fetch_orderbook_walls, pair, 20, prec)
+                                    c15_chk = await asyncio.to_thread(fetch_indodax_ohlcv, pair, "15", 3)
+                                    c1h_chk = await asyncio.to_thread(fetch_indodax_ohlcv, pair, "60", 7)
+                                    conf_chk = evaluate_entry_confluence(
+                                        strategy_name=str(pos.get("strategy_name") or "DIP_MEAN_REVERSION"),
+                                        pair=pair,
+                                        candles_15m=c15_chk,
+                                        candles_1h=c1h_chk,
+                                        spread_pct=float(walls_chk.get("spread_pct") or 0.20),
+                                        orderbook_walls=walls_chk,
+                                        tp_pct=max(0.035, (float(pos["tp_price"]) - float(pos["entry_price"])) / max(1.0, float(pos["entry_price"]))),
+                                    )
+                                    if not conf_chk.get("passed") and conf_chk.get("veto_reason") in (
+                                        "SELL_WALL_BLOCKING", "FALLING_KNIFE_NO_REVERSAL", "BLOWOFF_SHOOTING_STAR",
+                                        "NEGATIVE_OBI_SELL_PRESSURE", "OVEREXTENDED_ABOVE_1H_EMA21", "RSI_15M_OVERBOUGHT_CHASE",
+                                    ):
+                                        cancel_reason = "CANCELLED_SETUP_INVALID"
+                                except Exception:
+                                    pass
+                            if cancel_reason:
+                                try:
+                                    await self.client.cancel_order(pair, str(buy_oid))
+                                    self.add_dry_powder(float(pos["total_cost_idr"]))
+                                    with self.db.get_connection() as conn:
+                                        conn.execute(
+                                            "UPDATE satellite_positions SET status = ?, closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                            (cancel_reason, now_iso, pid),
+                                        )
+                                        conn.commit()
+                                    expired_buys += 1
+                                    logger.info("component=satellite_swing action=%s pair=%s order_id=%s", cancel_reason, pair, buy_oid)
+                                    continue
+                                except Exception as exc:
+                                    logger.warning(f"Auto-cancel ({cancel_reason}) failed for {pair}: {exc}")
+
                 # Check 6h TTL expiry
                 exp_raw = pos.get("buy_expires_at")
                 if exp_raw:
@@ -852,15 +909,16 @@ class SatelliteSwingManager:
                 trail_stop = max(stops) if stops else None
 
                 # Live 15m EMA(9) 2-bar break / Volume-Decay Exhaustion for profitable runners (>= +3.5%)
-                if trail_stop is None and not is_paper and not is_shadow and float(pos["entry_price"]) > 0 and last_p >= float(pos["entry_price"]) * 1.035:
-                    try:
-                        c15m = await asyncio.to_thread(fetch_indodax_ohlcv, pair, "15", 2)
-                        sig = evaluate_exit_momentum_signal(float(pos["entry_price"]), last_p, new_peak, c15m)
-                        if sig.get("should_exit"):
-                            trail_stop = last_p
-                            logger.info("component=exit_momentum pair=%s reason=%s price=%.2f", pair, sig.get("reason"), last_p)
-                    except Exception as exc:
-                        logger.debug(f"15m exit momentum check skipped for {pair}: {exc}")
+                if not is_paper and not is_shadow and float(pos["entry_price"]) > 0 and last_p >= float(pos["entry_price"]) * 1.035:
+                    if trail_stop is None or last_p > trail_stop:
+                        try:
+                            c15m = await asyncio.to_thread(fetch_indodax_ohlcv, pair, "15", 2)
+                            sig = evaluate_exit_momentum_signal(float(pos["entry_price"]), last_p, new_peak, c15m)
+                            if sig.get("should_exit"):
+                                trail_stop = last_p
+                                logger.info("component=exit_momentum pair=%s reason=%s price=%.2f", pair, sig.get("reason"), last_p)
+                        except Exception as exc:
+                            logger.debug(f"15m exit momentum check skipped for {pair}: {exc}")
                 if trail_stop is not None:
                     with self.db.get_connection() as conn:
                         conn.execute("UPDATE satellite_positions SET mfe_stop_price = ? WHERE id = ?", (trail_stop, pid))
@@ -1105,6 +1163,75 @@ class SatelliteSwingManager:
         if not cb.get("allowed", True):
             logger.info(f"Satellite circuit breaker active: {cb.get('reason')}")
             slot_budget = 0.0
+
+        # Smart Opportunity-Cost Rotation (Rule C): replace stale unfilled BUY_PENDING if a >=82 confluence challenger appears
+        if not self.paper_mode and slot_budget == 0 and cb.get("allowed", True) and self.strategy_router and hasattr(self.strategy_router, "pick_top_candidates"):
+            now_ts_rot = datetime.now(timezone.utc).timestamp()
+            last_rot_ts = self._get_float_state("sat_last_rotation_ts", 0.0)
+            if (now_ts_rot - last_rot_ts) >= 1800.0:
+                with self.db.get_connection() as conn:
+                    pend_rows = conn.execute(
+                        "SELECT * FROM satellite_positions WHERE is_shadow = 0 AND status = 'BUY_PENDING' ORDER BY id ASC"
+                    ).fetchall()
+                    tp_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM satellite_positions WHERE is_shadow = 0 AND status = 'TP_PENDING'"
+                    ).fetchone()[0]
+                if len(pend_rows) == 1 and int(tp_cnt or 0) == 0:
+                    pend = dict(pend_rows[0])
+                    try:
+                        p_dt = datetime.fromisoformat(str(pend.get("created_at") or "").replace("Z", "+00:00"))
+                        if p_dt.tzinfo is None:
+                            p_dt = p_dt.replace(tzinfo=timezone.utc)
+                        p_age_min = (datetime.now(timezone.utc) - p_dt).total_seconds() / 60.0
+                    except Exception:
+                        p_age_min = 0.0
+                    min_trade = float(getattr(self.settings, "SATELLITE_MIN_TRADE_IDR", 15000.0))
+                    pot_dry = self.get_dry_powder_idr() + float(pend.get("total_cost_idr") or 0.0)
+                    if p_age_min >= 15.0 and pot_dry >= min_trade and pend.get("buy_order_id"):
+                        challengers = self.strategy_router.pick_top_candidates(
+                            fng_score=fng_score, btc_24h_pct=btc_24h_pct, breadth_up_pct=breadth_up_pct,
+                            news_sentiment=news_sentiment, open_pairs={str(pend["pair"]).upper()}, open_rung1_prices={}, limit=5,
+                        )
+                        best_ch_score = 0.0
+                        for ch in challengers:
+                            try:
+                                c_prec = float(ch.get("price_precision") or 1.0)
+                                w_ch = await asyncio.to_thread(fetch_orderbook_walls, ch["pair"], 20, c_prec)
+                                c15_ch = await asyncio.to_thread(fetch_indodax_ohlcv, ch["pair"], "15", 3)
+                                c1h_ch = await asyncio.to_thread(fetch_indodax_ohlcv, ch["pair"], "60", 7)
+                                conf_ch = evaluate_entry_confluence(
+                                    strategy_name=ch.get("strategy_name", "DIP_MEAN_REVERSION"),
+                                    pair=ch["pair"], candles_15m=c15_ch, candles_1h=c1h_ch,
+                                    spread_pct=float(w_ch.get("spread_pct") or 0.20), orderbook_walls=w_ch,
+                                    tp_pct=float(ch.get("tp_pct") or 0.045),
+                                )
+                                if conf_ch.get("passed"):
+                                    best_ch_score = max(best_ch_score, float(conf_ch.get("confluence_score") or 0.0))
+                            except Exception:
+                                continue
+                        tickers_rot = (summaries.get("tickers") if isinstance(summaries, dict) and isinstance(summaries.get("tickers"), dict) else summaries) or {}
+                        pt_info = tickers_rot.get(str(pend["pair"]).lower()) or tickers_rot.get(str(pend["pair"]).lower().replace("_", "")) or {}
+                        pend_last = float(pt_info.get("last") or 0.0)
+                        pend_conf = float(pend.get("confluence_score") or 60.0)
+                        if best_ch_score >= 82.0 and (best_ch_score >= pend_conf + 15.0 or pend_last >= float(pend["entry_price"]) * 1.010):
+                            try:
+                                st_p = await self.client.get_order_status(str(pend["pair"]), str(pend["buy_order_id"]))
+                                st_pu = str(st_p.get("status") or "").upper()
+                                ex_pq = float(st_p.get("executedQty") or st_p.get("executed_quantity") or 0.0)
+                                if st_pu not in ("FILLED", "CLOSED") and ex_pq == 0.0:
+                                    await self.client.cancel_order(str(pend["pair"]), str(pend["buy_order_id"]))
+                                    self.add_dry_powder(float(pend["total_cost_idr"]))
+                                    with self.db.get_connection() as conn:
+                                        conn.execute(
+                                            "UPDATE satellite_positions SET status = 'CANCELLED_ROTATED_BETTER', closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                            (datetime.now(timezone.utc).isoformat(), pend["id"]),
+                                        )
+                                        conn.commit()
+                                    self._set_float_state("sat_last_rotation_ts", now_ts_rot)
+                                    _, slot_budget = self.compute_slot_budget(total_equity_idr)
+                                    logger.info("component=satellite_swing action=CANCELLED_ROTATED_BETTER old=%s new_score=%.1f", pend["pair"], best_ch_score)
+                            except Exception as exc:
+                                logger.warning(f"Opportunity-cost rotation failed for {pend['pair']}: {exc}")
         entries_placed = 0
         if slot_budget > 0:
             with self.db.get_connection() as conn:
@@ -1278,8 +1405,8 @@ class SatelliteSwingManager:
                                         pair, asset, status, is_paper, buy_order_id,
                                         entry_price, qty, notional_idr, buy_fee_idr, total_cost_idr,
                                         tp_price, be_price, buy_expires_at, strategy_name, is_shadow,
-                                        regime_at_entry, range_pos_at_entry, be_days
-                                    ) VALUES (?, ?, 'BUY_PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                                        regime_at_entry, range_pos_at_entry, be_days, confluence_score
+                                    ) VALUES (?, ?, 'BUY_PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                                     """,
                                     (
                                         cand["pair"],
@@ -1298,6 +1425,7 @@ class SatelliteSwingManager:
                                         cand.get("regime", "NEUTRAL"),
                                         cand.get("rpos", 0.5),
                                         int(cand.get("be_days") or 14),
+                                        float(cand.get("confluence_score") or 60.0),
                                     ),
                                 )
                                 conn.commit()
@@ -1349,7 +1477,7 @@ class SatelliteSwingManager:
                 trial_specs.append((str(tr["strategy_id"]), json.loads(tr["spec_json"])))
             except Exception as exc:
                 logger.warning(f"Skipping malformed spec_json for {tr['strategy_id']}: {exc}")
-        for builtin_id in ("DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK", "RANGE_GRID_HARVESTER", "CAPITULATION_SNIPER"):
+        for builtin_id in ("DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK", "RANGE_GRID_HARVESTER", "CAPITULATION_SNIPER", "EARLY_BREAKOUT_IGNITION"):
             if all(sid != builtin_id for sid, _ in trial_specs):
                 trial_specs.append((builtin_id, None))
 

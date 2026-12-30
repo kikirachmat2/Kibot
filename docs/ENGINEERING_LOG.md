@@ -102,3 +102,12 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
 - **Next-Level Upgrade Proposal**:
   1. Add Indodax WebSocket depth/trade stream for sub-second breakout ignition.
   2. Add adaptive per-hour liquidity heat map to avoid thin Asian-night spread spikes.
+
+## 2026-12-30 | Fix 4 Audit Logic Bugs + Smart Unfilled `BUY_PENDING` Auto-Cancel & Rotation
+- **Files**: `core/ta_confluence.py`, `core/backtester.py`, `core/strategy_router.py`, `core/satellite_swing.py`, `storage/database.py`, `tests/test_ta_confluence_and_runner.py`
+- **Fix/Change**:
+  - Closed sandbox TA/OBI bypass via `_classify_strategy_family()` + split `net_rr` hurdle (`1.35` momentum, `1.00` mean-reversion/range).
+  - Added honest `hard_sl_pct: 0.030` to all built-in backtest specs & demoted `EARLY_BREAKOUT_IGNITION` to shadow-only until `PF >= 1.4`.
+  - Fixed dead code on live 15m `EMA(9) 2-bar break` / `Volume-Decay` exit.
+  - Added `CANCELLED_RAN_AWAY`, `CANCELLED_SETUP_INVALID`, and `CANCELLED_ROTATED_BETTER` (30m anti-churn, `>= 15m` age, `executedQty == 0` verified) for unfilled `BUY_PENDING` orders.
+- **Verification Proof**: `py_compile`, `check_secrets.py`, SG2 full `pytest`, `simulate_chaos_and_regimes.py`, `run_quant_backtest.py`, and 60s live check.

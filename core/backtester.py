@@ -17,6 +17,7 @@ BUILTIN_QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
         "strategy_id": "DIP_MEAN_REVERSION",
         "entry_discount_pct": 0.003,
         "tp_pct": 0.042,
+        "hard_sl_pct": 0.030,
         "trail_trigger_pct": 0.022,
         "trail_floor_pct": 0.010,
         "be_days": 7,
@@ -26,6 +27,7 @@ BUILTIN_QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
         "strategy_id": "CAPITULATION_SNIPER",
         "entry_discount_pct": 0.005,
         "tp_pct": 0.058,
+        "hard_sl_pct": 0.030,
         "trail_trigger_pct": 0.030,
         "trail_floor_pct": 0.012,
         "be_days": 10,
@@ -35,6 +37,7 @@ BUILTIN_QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
         "strategy_id": "MOMENTUM_PULLBACK",
         "entry_discount_pct": 0.002,
         "tp_pct": 0.045,
+        "hard_sl_pct": 0.030,
         "trail_trigger_pct": 0.025,
         "trail_floor_pct": 0.010,
         "be_days": 7,
@@ -44,6 +47,7 @@ BUILTIN_QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
         "strategy_id": "RANGE_GRID_HARVESTER",
         "entry_discount_pct": 0.002,
         "tp_pct": 0.036,
+        "hard_sl_pct": 0.030,
         "trail_trigger_pct": 0.020,
         "trail_floor_pct": 0.009,
         "be_days": 7,
@@ -52,7 +56,7 @@ BUILTIN_QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
     "EARLY_BREAKOUT_IGNITION": {
         "strategy_id": "EARLY_BREAKOUT_IGNITION",
         "entry_discount_pct": 0.0015,
-        "tp_pct": 0.18,
+        "tp_pct": 0.12,
         "hard_sl_pct": 0.028,
         "trail_trigger_pct": 0.020,
         "trail_floor_pct": 0.010,
@@ -77,7 +81,7 @@ def _entry_signal(strategy_id: str, ind: Dict[str, Any], spec: Optional[Dict[str
     if strategy_id == "RANGE_GRID_HARVESTER":
         return trend == "CHOP" and bb_b <= 0.15 and rsi <= (rsi_cap or 42.0)
     if strategy_id == "EARLY_BREAKOUT_IGNITION":
-        return float(ind.get("close", 0.0)) > float(ind.get("ema9", 0.0)) > float(ind.get("ema21", 0.0)) and 50.0 <= rsi <= (rsi_cap or 74.0) and bool(ind.get("macd_turning_up")) and vz >= 1.0
+        return float(ind.get("close", 0.0)) > float(ind.get("ema9", 0.0)) > float(ind.get("ema21", 0.0)) > float(ind.get("ema50", 0.0)) and 52.0 <= rsi <= (rsi_cap or 70.0) and bool(ind.get("macd_turning_up")) and vz >= 1.5
     return rsi <= (rsi_cap or 38.0) and bb_b <= 0.25
 
 

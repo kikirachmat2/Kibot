@@ -157,13 +157,13 @@ class StrategyRouter:
         regime = self.classify_regime(fng_score, btc_24h_pct, breadth_up_pct, news_sentiment)
         btc_w, eth_w = get_regime_weights(regime, fng_score)
         if regime == "EXTREME_FEAR":
-            base_order = ["RS_MOMENTUM_LEADER", "CAPITULATION_SNIPER", "EARLY_BREAKOUT_IGNITION"]
+            base_order = ["RS_MOMENTUM_LEADER", "CAPITULATION_SNIPER"]
         elif regime == "BEARISH":
-            base_order = ["RS_MOMENTUM_LEADER", "DIP_MEAN_REVERSION", "EARLY_BREAKOUT_IGNITION"]
+            base_order = ["RS_MOMENTUM_LEADER", "DIP_MEAN_REVERSION"]
         elif regime == "BULLISH_MOMENTUM":
-            base_order = ["RS_MOMENTUM_LEADER", "EARLY_BREAKOUT_IGNITION", "MOMENTUM_PULLBACK", "DIP_MEAN_REVERSION"]
+            base_order = ["RS_MOMENTUM_LEADER", "MOMENTUM_PULLBACK", "DIP_MEAN_REVERSION"]
         else:
-            base_order = ["RS_MOMENTUM_LEADER", "EARLY_BREAKOUT_IGNITION", "RANGE_GRID_HARVESTER", "DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK"]
+            base_order = ["RS_MOMENTUM_LEADER", "RANGE_GRID_HARVESTER", "DIP_MEAN_REVERSION", "MOMENTUM_PULLBACK"]
 
         scores = self.get_strategy_scores()
         # Append matching LIVE_ELIGIBLE sandbox strategies
@@ -282,13 +282,21 @@ class StrategyRouter:
         buy_ttl_hours = 6
 
         if strategy_name == "RS_MOMENTUM_LEADER":
-            if tier != "TIER1_BLUECHIP" and pair != "PAXG_IDR":
+            if tier == "BLOCKED_ILLIQUID" and pair != "PAXG_IDR":
                 return None
-            min_vol = 500_000_000.0 if pair == "PAXG_IDR" else 2_000_000_000.0
+            if tier == "TIER3_WATCHLIST":
+                if vol_idr < 2_000_000_000.0 or spread > 0.35 or not (2.5 <= chg24 <= 25.0) or pullback > 12.0:
+                    return None
+            elif tier == "TIER2_LIQUID_MIDCAP":
+                if vol_idr < 1_500_000_000.0 or spread > 0.35:
+                    return None
+            elif tier != "TIER1_BLUECHIP" and pair != "PAXG_IDR":
+                return None
+            min_vol = 500_000_000.0 if pair == "PAXG_IDR" else 1_500_000_000.0
             if vol_idr < min_vol or spread > 0.35:
                 return None
             rel_strength = chg24 - btc_24h_pct
-            if rel_strength < 1.5 or not (1.5 <= chg24 <= 15.0):
+            if rel_strength < 1.5 or not (1.5 <= chg24 <= 25.0):
                 return None
             limit_raw = bid_p if bid_p > 0 else last_p * 0.999
             tp_pct, be_pct, be_days, buy_ttl_hours = 0.075, 0.012, 10, 6
@@ -311,9 +319,11 @@ class StrategyRouter:
             limit_raw = last_p * 0.997
             tp_pct = 0.045
         elif strategy_name == "MOMENTUM_PULLBACK":
-            if not (40 <= fng_score <= 82) or tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP"):
+            if not (40 <= fng_score <= 82) or tier not in ("TIER1_BLUECHIP", "TIER2_LIQUID_MIDCAP", "TIER3_WATCHLIST"):
                 return None
-            if vol_idr < 1_500_000_000.0 or spread > 0.30 or not (chg24 >= 1.0 or chg7d >= 3.0) or not (1.5 <= pullback <= 3.5) or not (0.40 <= rpos <= 0.85):
+            if tier == "TIER3_WATCHLIST" and (vol_idr < 2_000_000_000.0 or spread > 0.35 or not (1.5 <= pullback <= 8.0) or not (0.45 <= rpos <= 0.90)):
+                return None
+            if vol_idr < 1_500_000_000.0 or spread > 0.35 or not (chg24 >= 1.0 or chg7d >= 3.0) or not (1.5 <= pullback <= 8.0) or not (0.40 <= rpos <= 0.90):
                 return None
             limit_raw = last_p * 0.9975
             tp_pct = 0.055
@@ -339,6 +349,13 @@ class StrategyRouter:
         elif spec_override is not None:
             if tier != "TIER1_BLUECHIP" or vol_idr < float(spec_override.get("min_vol_idr", 2e9)) or spread > float(spec_override.get("max_spread_pct", 0.30)):
                 return None
+            sname_u = strategy_name.upper()
+            if any(k in sname_u for k in ("MOMENTUM", "BREAKOUT", "LEADER", "SURGE", "TREND")):
+                if chg24 < 1.5 or rpos < 0.45:
+                    return None
+            else:
+                if pullback < 2.0 or rpos > 0.40:
+                    return None
             disc = float(spec_override.get("entry_discount_pct", 0.005))
             limit_raw = last_p * (1.0 - disc)
             tp_pct = float(spec_override.get("tp_pct", 0.045))
@@ -366,7 +383,8 @@ class StrategyRouter:
         boost_bonus = 15.0 if sym in watchlist_boost else 0.0
         pair_bonus = float((learning.get("pair_adjustments") or {}).get(pair, 0.0))
         strat_bonus = float((learning.get("strategy_adjustments") or {}).get(strategy_name, 0.0))
-        rank_score = (vol_idr / 1e9) * 0.4 + pullback * 2.0 + hist_wr * 20.0 - spread * 10.0 + boost_bonus + pair_bonus + strat_bonus
+        builtin_bonus = 5.0 if spec_override is None else 0.0
+        rank_score = (vol_idr / 1e9) * 0.4 + pullback * 2.0 + hist_wr * 20.0 - spread * 10.0 + boost_bonus + pair_bonus + strat_bonus + builtin_bonus
         return {
             "pair": pair,
             "asset": str(coin.get("base_asset") or pair.split("_")[0]),
