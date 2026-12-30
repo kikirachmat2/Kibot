@@ -417,6 +417,19 @@ class SatelliteSwingManager:
                 "SELECT * FROM satellite_positions WHERE status IN ('BUY_PENDING', 'TP_PENDING') ORDER BY id ASC"
             ).fetchall()
 
+        live_free_balances: Optional[Dict[str, float]] = None
+        if not self.paper_mode and open_rows and hasattr(self.client, "get_detailed_balance"):
+            try:
+                _det = await self.client.get_detailed_balance()
+                if isinstance(_det, dict):
+                    live_free_balances = {
+                        str(k).upper(): float((v or {}).get("free", 0.0) or 0.0)
+                        for k, v in _det.items()
+                        if isinstance(v, dict)
+                    }
+            except Exception as exc:
+                logger.warning("component=satellite_swing action=get_detailed_balance error=%r next_auto_action=use_db_qty", exc)
+
         for row in open_rows:
             pos = dict(row)
             pid = pos["id"]
@@ -437,14 +450,34 @@ class SatelliteSwingManager:
             if status == "BUY_PENDING":
                 buy_oid = pos.get("buy_order_id")
                 filled = False
+                actual_qty = float(pos["qty"])
+                actual_entry_p = float(pos["entry_price"])
                 if not is_paper and buy_oid:
                     try:
                         st = await self.client.get_order_status(pair, str(buy_oid))
                         ostatus = str(st.get("status") or "").upper()
+                        ex_q = float(st.get("executedQty") or st.get("executed_quantity") or 0.0)
                         if ostatus in ("FILLED", "CLOSED"):
                             filled = True
-                    except Exception:
-                        pass
+                            if ex_q > 0:
+                                actual_qty = ex_q
+                            ex_p = float(st.get("price") or 0.0)
+                            if ex_p > 0:
+                                actual_entry_p = ex_p
+                        elif ostatus in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED") and ex_q == 0.0:
+                            if not is_shadow:
+                                self.add_dry_powder(float(pos["total_cost_idr"]))
+                            with self.db.get_connection() as conn:
+                                conn.execute(
+                                    "UPDATE satellite_positions SET status = 'CANCELLED_EXCHANGE', closed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                    (now_iso, pid),
+                                )
+                                conn.commit()
+                            expired_buys += 1
+                            logger.info("component=satellite_swing action=CANCELLED_EXCHANGE pair=%s order_id=%s status=%s", pair, buy_oid, ostatus)
+                            continue
+                    except Exception as exc:
+                        logger.warning("component=satellite_swing action=buy_status_check pair=%s oid=%s error=%r next_auto_action=retry_next_tick", pair, buy_oid, exc)
                 else:
                     if 0 < last_p <= float(pos["entry_price"]):
                         filled = True
@@ -453,12 +486,18 @@ class SatelliteSwingManager:
                     reconciled_fills += 1
                     if not is_shadow:
                         trade_happened = True
-                    qty = float(pos["qty"])
-                    entry_p = float(pos["entry_price"])
+                    qty = actual_qty
+                    entry_p = actual_entry_p
                     notional = round(qty * entry_p, 2)
                     buy_fee = round(notional * f_b, 2)
                     total_cost = round(notional + buy_fee, 2)
                     tp_price = float(pos["tp_price"])
+                    q_inc = float(rule.get("quantity_increment") or 1e-8)
+                    sell_qty_avail = qty
+                    if not is_paper and live_free_balances is not None and asset in live_free_balances:
+                        capped = IndodaxClient.snap_qty(min(qty, live_free_balances[asset]), q_inc)
+                        if capped > 0:
+                            sell_qty_avail = capped
 
                     if not is_shadow and self.portfolio is not None:
                         self.portfolio.record_trade(
@@ -480,9 +519,8 @@ class SatelliteSwingManager:
                     if not is_paper:
                         try:
                             if is_runner_fill and notional >= 25_000.0:
-                                q_inc = float(rule.get("quantity_increment") or 1e-8)
-                                ta_qty = IndodaxClient.snap_qty(qty * 0.50, q_inc)
-                                tb_qty = IndodaxClient.snap_qty(qty - ta_qty, q_inc)
+                                ta_qty = IndodaxClient.snap_qty(sell_qty_avail * 0.50, q_inc)
+                                tb_qty = IndodaxClient.snap_qty(sell_qty_avail - ta_qty, q_inc)
                                 ta_price = IndodaxClient.snap_price(entry_p * 1.055, prec, round_down=False)
                                 if ta_qty > 0 and tb_qty > 0 and (ta_qty * ta_price) >= 10_000.0 and (tb_qty * entry_p) >= 10_000.0:
                                     res = await self.client.place_sell_order(pair, ta_price, ta_qty, order_type="LIMIT")
@@ -491,22 +529,23 @@ class SatelliteSwingManager:
                                         tranche_b_active = 1
                                         tranche_b_qty = tb_qty
                             if not tp_oid:
-                                res = await self.client.place_sell_order(pair, tp_price, qty, order_type="LIMIT")
+                                res = await self.client.place_sell_order(pair, tp_price, sell_qty_avail, order_type="LIMIT")
                                 tp_oid = str(res.get("orderId") or res.get("order_id") or "") or None
-                        except Exception:
+                        except Exception as exc:
                             tp_oid = None
+                            logger.warning("component=satellite_swing action=place_tp_on_fill pair=%s error=%r next_auto_action=retry_next_tick", pair, exc)
 
                     with self.db.get_connection() as conn:
                         conn.execute(
                             """
                             UPDATE satellite_positions
-                            SET status = 'TP_PENDING', tp_order_id = ?, notional_idr = ?, buy_fee_idr = ?,
+                            SET status = 'TP_PENDING', entry_price = ?, qty = ?, tp_order_id = ?, notional_idr = ?, buy_fee_idr = ?,
                                 total_cost_idr = ?, highest_price = ?, filled_at = ?,
                                 tp_tranche_b_active = ?, tp_tranche_b_qty = ?, tranche_b_peak_price = ?,
                                 updated_at = CURRENT_TIMESTAMP
                             WHERE id = ?
                             """,
-                            (tp_oid, notional, buy_fee, total_cost, max(entry_p, last_p), now_iso, tranche_b_active, tranche_b_qty, max(entry_p, last_p), pid),
+                            (entry_p, qty, tp_oid, notional, buy_fee, total_cost, max(entry_p, last_p), now_iso, tranche_b_active, tranche_b_qty, max(entry_p, last_p), pid),
                         )
                         conn.commit()
                     continue
@@ -600,16 +639,22 @@ class SatelliteSwingManager:
 
             if status == "TP_PENDING":
                 tp_oid = pos.get("tp_order_id")
+                q_inc = float(rule.get("quantity_increment") or 1e-8)
                 if not is_paper and not tp_oid:
                     try:
-                        res = await self.client.place_sell_order(pair, float(pos["tp_price"]), float(pos["qty"]), order_type="LIMIT")
+                        tp_qty = float(pos["qty"])
+                        if live_free_balances is not None and asset in live_free_balances:
+                            capped_tp = IndodaxClient.snap_qty(min(tp_qty, live_free_balances[asset]), q_inc)
+                            if capped_tp > 0:
+                                tp_qty = capped_tp
+                        res = await self.client.place_sell_order(pair, float(pos["tp_price"]), tp_qty, order_type="LIMIT")
                         tp_oid = str(res.get("orderId") or res.get("order_id") or "") or None
                         if tp_oid:
                             with self.db.get_connection() as conn:
                                 conn.execute("UPDATE satellite_positions SET tp_order_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (tp_oid, pid))
                                 conn.commit()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("component=satellite_swing action=place_missing_tp pair=%s error=%r next_auto_action=retry_next_tick", pair, exc)
 
                 tp_filled = False
                 exit_p = float(pos["tp_price"])
@@ -620,8 +665,8 @@ class SatelliteSwingManager:
                             tp_filled = True
                             if float(st.get("price") or 0.0) > 0:
                                 exit_p = float(st["price"])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("component=satellite_swing action=tp_status_check pair=%s oid=%s error=%r next_auto_action=retry_next_tick", pair, tp_oid, exc)
                 else:
                     if last_p >= float(pos["tp_price"]):
                         tp_filled = True
@@ -801,6 +846,33 @@ class SatelliteSwingManager:
                             sl_exit_p = IndodaxClient.snap_price(min(sl_price, last_p), prec, round_down=True)
                             sl_fee_rate = IDR_SELL_FEES.taker_pct / 100.0
                             sl_qty = float(pos["qty"])
+                            if not is_paper and live_free_balances is not None and asset in live_free_balances:
+                                capped_sl = IndodaxClient.snap_qty(min(sl_qty, live_free_balances[asset]), q_inc)
+                                if capped_sl > 0:
+                                    sl_qty = capped_sl
+                            if not is_paper and (sl_qty * sl_exit_p) < 10_000.0:
+                                logger.warning(
+                                    "component=satellite_swing action=hard_sl_below_exchange_min pair=%s est_idr=%.2f next_auto_action=ratchet_tp_to_min_executable",
+                                    pair, sl_qty * sl_exit_p,
+                                )
+                                min_exec_tp = max(
+                                    float(pos["be_price"]),
+                                    IndodaxClient.snap_price(10_150.0 / max(1e-8, sl_qty), prec, round_down=False),
+                                )
+                                try:
+                                    if tp_oid:
+                                        await self.client.cancel_order(pair, str(tp_oid))
+                                    r_min = await self.client.place_sell_order(pair, min_exec_tp, sl_qty, order_type="LIMIT")
+                                    new_tp_oid = str(r_min.get("orderId") or r_min.get("order_id") or "") or tp_oid
+                                    with self.db.get_connection() as conn:
+                                        conn.execute(
+                                            "UPDATE satellite_positions SET tp_price = ?, tp_order_id = ?, be_ratcheted = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                            (min_exec_tp, new_tp_oid, pid),
+                                        )
+                                        conn.commit()
+                                except Exception as exc_min:
+                                    logger.warning("component=satellite_swing action=ratchet_min_tp pair=%s error=%r", pair, exc_min)
+                                continue
                             if not is_paper:
                                 sl_exit_ok = False
                                 try:
@@ -809,7 +881,7 @@ class SatelliteSwingManager:
                                         if str(st.get("status") or "").upper() in ("FILLED", "CLOSED"):
                                             continue
                                         await self.client.cancel_order(pair, str(tp_oid))
-                                    res_sl = await self.client.place_sell_order(pair, sl_exit_p, float(pos["qty"]), order_type="MARKET")
+                                    res_sl = await self.client.place_sell_order(pair, sl_exit_p, sl_qty, order_type="MARKET")
                                     if res_sl and (res_sl.get("orderId") or res_sl.get("order_id")):
                                         sl_exit_ok = True
                                         _raw_p = float(res_sl.get("price") or 0.0)
@@ -1244,6 +1316,13 @@ class SatelliteSwingManager:
                 for r in open_rows
                 if str(r["strategy_name"]) == "RANGE_GRID_HARVESTER"
             }
+            gate_pre = self.strategy_router._read_gate_safe() if self.strategy_router else read_zura_gate()
+            default_max_pos = 1 if total_equity_idr < 250_000.0 else (2 if total_equity_idr < 1_000_000.0 else 3)
+            max_pos = int(((gate_pre.get("altcoin_wave_sleeve") or {}).get("max_positions")) or default_max_pos)
+            if len(open_rows) >= max_pos and not open_rung1:
+                slot_budget = 0.0
+
+        if slot_budget > 0:
 
             cand = None
             pair_atr_scale = 1.0
@@ -1352,7 +1431,8 @@ class SatelliteSwingManager:
                     scaled_budget = round(base_budget * effective_mult, 2)
                     f_b = IDR_BUY_FEES.maker_pct / 100.0
                     exchange_min_idr = max(10_000.0, float(cand.get("trade_min_base_currency") or 10_000.0))
-                    min_required_budget = round(exchange_min_idr * (1.0 + f_b), 2)
+                    sl_safe_min_idr = max(12_000.0, round(exchange_min_idr / 0.94, 2))
+                    min_required_budget = round(sl_safe_min_idr * (1.0 + f_b), 2)
                     if scaled_budget < min_required_budget:
                         if shield_mode == "NORMAL_STABLE" and gate_mult >= 0.75 and self.get_dry_powder_idr() >= min_required_budget:
                             scaled_budget = min_required_budget
@@ -1373,7 +1453,7 @@ class SatelliteSwingManager:
                     qty = IndodaxClient.snap_qty(notional / cand["limit_price"], cand.get("quantity_increment", 1e-8))
                     actual_notional = round(qty * cand["limit_price"], 2)
                     min_qty = float(cand.get("trade_min_traded_currency") or 0.0)
-                    if qty > 0 and actual_notional >= exchange_min_idr and qty >= min_qty:
+                    if qty > 0 and actual_notional >= sl_safe_min_idr and qty >= min_qty:
                         buy_fee = round(actual_notional * f_b, 2)
                         total_cost = round(actual_notional + buy_fee, 2)
                         buy_oid = f"PAPER-SAT-{int(datetime.now(timezone.utc).timestamp())}"

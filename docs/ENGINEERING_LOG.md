@@ -111,3 +111,11 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
   - Fixed dead code on live 15m `EMA(9) 2-bar break` / `Volume-Decay` exit.
   - Added `CANCELLED_RAN_AWAY`, `CANCELLED_SETUP_INVALID`, and `CANCELLED_ROTATED_BETTER` (30m anti-churn, `>= 15m` age, `executedQty == 0` verified) for unfilled `BUY_PENDING` orders.
 - **Verification Proof**: `py_compile`, `check_secrets.py`, SG2 full `pytest`, `simulate_chaos_and_regimes.py`, `run_quant_backtest.py`, and 60s live check.
+
+## 2026-12-30 | Final P0/P1 Financial Bug-Sweep & Accounting Sync
+- **Files**: `core/satellite_swing.py`, `main.py`, `tests/test_final_bug_sweep.py`
+- **Fix/Change**:
+  - Enforced `sl_safe_min_idr >= 12,000` (so `-3.2%` SL never drops below Indodax `Rp 10,000` min sell) + `max_positions` guard at micro equity.
+  - Added Hard SL dust guard (ratchets TP to min executable `>= Rp 10,150` if legacy micro position drops below `Rp 10,000`).
+  - Added `CANCELLED_EXCHANGE` sync, actual `executedQty`/`price` fill sync, free-balance sell cap, and replaced silent `except: pass` with structured warnings.
+  - Fixed `_write_portfolio_live_bus()` `open_orders` count, altcoin pricing in KPI/bus, and instant balance sync in `fast_satellite_exit_loop()`.

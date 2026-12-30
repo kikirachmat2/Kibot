@@ -189,16 +189,20 @@ class KiBotV3Orchestrator:
 
             total_eq = 0.0
             try:
-                held = [a.upper() for a, q in bal.items() if a.lower() != "idr" and float(q or 0) > 0]
-                prices = self.get_current_prices(sorted(set((held or ["BTC", "ETH"]) + ["PAXG"])))
+                held_bal = {a.upper() for a, q in bal.items() if a.lower() != "idr" and float(q or 0) > 0}
+                held_db = {a.upper() for a, q in (self.portfolio.get_holdings() or {}).items() if a.upper() != "IDR" and float(q or 0) > 0}
+                all_held = sorted(held_bal | held_db | {"BTC", "ETH", "PAXG"})
+                prices = self.get_current_prices(all_held)
                 total_eq = float(self.portfolio.get_nav(prices) or 0.0)
             except Exception:
                 total_eq = float(_prev.get("total_equity_idr") or 0.0)
 
             open_orders = 0
             try:
-                if hasattr(self.portfolio, "db") and hasattr(self.portfolio.db, "get_open_orders"):
-                    open_orders = len(self.portfolio.db.get_open_orders() or [])
+                core_open = len(self.portfolio.get_open_orders(status="OPEN") or []) if hasattr(self.portfolio, "get_open_orders") else 0
+                with self.db.get_connection() as _oc:
+                    sat_open = int(_oc.execute("SELECT COUNT(*) FROM satellite_positions WHERE is_shadow = 0 AND status IN ('BUY_PENDING', 'TP_PENDING')").fetchone()[0] or 0)
+                open_orders = core_open + sat_open
             except Exception:
                 open_orders = int(_prev.get("open_orders") or 0)
 
@@ -2059,7 +2063,8 @@ class KiBotV3Orchestrator:
                         now_kpi = time.time()
                         last_hist_ts = float(getattr(self, "_last_kpi_hist_ts", 0.0) or 0.0)
                         should_save_hist = (now_kpi - last_hist_ts) >= 21600.0
-                        prices_kpi = self.get_current_prices(["BTC", "ETH", "USDT", "PAXG"])
+                        all_kpi_assets = sorted({a.upper() for a in (self.portfolio.get_holdings() or {}).keys() if a.upper() != "IDR"} | {"BTC", "ETH", "USDT", "PAXG"})
+                        prices_kpi = self.get_current_prices(all_kpi_assets)
                         self.kpi_tracker.compute_and_save(
                             prices=prices_kpi,
                             fng_score=self.fetch_fear_and_greed_score(),
@@ -2447,6 +2452,15 @@ class KiBotV3Orchestrator:
                             rec = await self.satellite.reconcile_positions()
                         if rec.get("trade_happened"):
                             self.event_detector.set_trade_happened(True)
+                            try:
+                                _f_bal = await self.indodax_client.get_balance()
+                                _f_assets = sorted({a.upper() for a, q in _f_bal.items() if a.lower() != "idr" and float(q or 0) > 0} | {"BTC", "ETH", "PAXG"})
+                                _f_px = self.get_current_prices(_f_assets)
+                                self.portfolio.reconcile_from_exchange_balances(_f_bal, _f_px)
+                                self._last_balance_snapshot = dict(_f_bal)
+                                self._write_portfolio_live_bus(_f_bal)
+                            except Exception as _sync_err:
+                                print(f"⚠️ Fast exit balance sync warning: {_sync_err}", flush=True)
             except Exception as e:
                 print(f"⚠️ Fast satellite exit loop warning: {e}", flush=True)
             await asyncio.sleep(interval)
