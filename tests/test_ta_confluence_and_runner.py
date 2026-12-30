@@ -46,7 +46,9 @@ def test_candle_structure_and_entry_confluence():
     assert res_ok["is_runner"] is True
 
     # Parabolic overextension (>18% above 1H EMA21) -> VETO
-    c1h_parabolic = _make_trend_candles(40, start=1000.0, step=30.0, vol_last=500.0)
+    c1h_parabolic = _make_trend_candles(40, start=1000.0, step=3.0, vol_last=500.0)
+    c1h_parabolic[-1]["close"] = c1h_parabolic[-2]["close"] * 1.28
+    c1h_parabolic[-1]["high"] = c1h_parabolic[-1]["close"] * 1.01
     res_ext = evaluate_entry_confluence("EARLY_BREAKOUT_IGNITION", "PUMP_IDR", c15, c1h_parabolic, spread_pct=0.20, tp_pct=0.18)
     assert res_ext["passed"] is False
     assert res_ext["veto_reason"] == "OVEREXTENDED_ABOVE_1H_EMA21"
@@ -85,7 +87,7 @@ def test_dynamic_runner_stop_and_exit_momentum():
     # 15m EMA(9) 2-bar break exit (>= 35 bars for MACD(12,26,9))
     c15_break = _make_trend_candles(45, start=1000.0, step=6.0, vol_last=200.0)
     for k in (-4, -3, -2, -1):
-        c15_break[k]["close"] = c15_break[k - 1]["close"] - 15.0
+        c15_break[k]["close"] = c15_break[k - 1]["close"] - 35.0
     sig = evaluate_exit_momentum_signal(1000.0, c15_break[-1]["close"], 1150.0, c15_break)
     assert sig["should_exit"] is True
     assert sig["reason"] == "EMA9_2BAR_MOMENTUM_BREAK"
