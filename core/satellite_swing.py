@@ -851,6 +851,9 @@ class SatelliteSwingManager:
                                 if capped_sl > 0:
                                     sl_qty = capped_sl
                             if not is_paper and (sl_qty * sl_exit_p) < 10_000.0:
+                                now_ts = datetime.now(timezone.utc).timestamp()
+                                if now_ts < self._get_float_state(f"sat_min_sell_cd_{pid}", 0.0):
+                                    continue
                                 min_exec_tp = max(
                                     float(pos["be_price"]),
                                     IndodaxClient.snap_price(10_150.0 / max(1e-8, sl_qty), prec, round_down=False),
@@ -884,6 +887,9 @@ class SatelliteSwingManager:
                                         )
                                         conn.commit()
                                 except Exception as exc_min:
+                                    msg_m = str(exc_min).lower()
+                                    if "-1111" in msg_m or "minimal amount" in msg_m:
+                                        self._set_float_state(f"sat_min_sell_cd_{pid}", now_ts + 300.0)
                                     logger.warning("component=satellite_swing action=ratchet_min_tp pair=%s error=%r", pair, exc_min)
                                 continue
                             if not is_paper:
