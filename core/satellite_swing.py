@@ -851,17 +851,30 @@ class SatelliteSwingManager:
                                 if capped_sl > 0:
                                     sl_qty = capped_sl
                             if not is_paper and (sl_qty * sl_exit_p) < 10_000.0:
-                                logger.warning(
-                                    "component=satellite_swing action=hard_sl_below_exchange_min pair=%s est_idr=%.2f next_auto_action=ratchet_tp_to_min_executable",
-                                    pair, sl_qty * sl_exit_p,
-                                )
                                 min_exec_tp = max(
                                     float(pos["be_price"]),
                                     IndodaxClient.snap_price(10_150.0 / max(1e-8, sl_qty), prec, round_down=False),
                                 )
-                                try:
-                                    if tp_oid:
+                                if int(pos.get("be_ratcheted") or 0) == 1 and float(pos.get("tp_price") or 0.0) >= min_exec_tp and tp_oid:
+                                    continue
+                                logger.warning(
+                                    "component=satellite_swing action=hard_sl_below_exchange_min pair=%s est_idr=%.2f next_auto_action=ratchet_tp_to_min_executable",
+                                    pair, sl_qty * sl_exit_p,
+                                )
+                                if tp_oid:
+                                    try:
                                         await self.client.cancel_order(pair, str(tp_oid))
+                                    except Exception as exc_cancel:
+                                        msg_c = str(exc_cancel).lower()
+                                        if "-2013" in msg_c or "404" in msg_c or "not exists" in msg_c:
+                                            logger.info("component=satellite_swing action=stale_tp_cleared pair=%s stale_oid=%s", pair, tp_oid)
+                                            tp_oid = None
+                                            with self.db.get_connection() as conn:
+                                                conn.execute("UPDATE satellite_positions SET tp_order_id = NULL WHERE id = ?", (pid,))
+                                                conn.commit()
+                                        else:
+                                            logger.warning("component=satellite_swing action=ratchet_cancel_tp pair=%s error=%r", pair, exc_cancel)
+                                try:
                                     r_min = await self.client.place_sell_order(pair, min_exec_tp, sl_qty, order_type="LIMIT")
                                     new_tp_oid = str(r_min.get("orderId") or r_min.get("order_id") or "") or tp_oid
                                     with self.db.get_connection() as conn:
@@ -1428,10 +1441,14 @@ class SatelliteSwingManager:
                     base_budget = slot_budget
                     if cand.get("is_sandbox") and float(cand.get("max_capital_pct") or 0.0) > 0:
                         base_budget = min(slot_budget, total_equity_idr * float(cand["max_capital_pct"]))
+                    elif total_equity_idr < 1_000_000.0:
+                        max_conc_budget = round(total_equity_idr * 0.30, 2)
+                        if base_budget < max_conc_budget:
+                            base_budget = min(self.get_dry_powder_idr(), max_conc_budget)
                     scaled_budget = round(base_budget * effective_mult, 2)
                     f_b = IDR_BUY_FEES.maker_pct / 100.0
                     exchange_min_idr = max(10_000.0, float(cand.get("trade_min_base_currency") or 10_000.0))
-                    sl_safe_min_idr = max(12_000.0, round(exchange_min_idr / 0.94, 2))
+                    sl_safe_min_idr = max(20_000.0, round(exchange_min_idr / 0.80, 2))
                     min_required_budget = round(sl_safe_min_idr * (1.0 + f_b), 2)
                     if scaled_budget < min_required_budget:
                         if shield_mode == "NORMAL_STABLE" and gate_mult >= 0.75 and self.get_dry_powder_idr() >= min_required_budget:

@@ -365,6 +365,13 @@ class StrategyRouter:
         else:
             return None
 
+        # Anti-falling-knife guard for non-bluechip altcoins
+        if tier != "TIER1_BLUECHIP":
+            if vol_idr < 3_000_000_000.0:
+                return None
+            if chg24 < -5.0 or (rpos < 0.08 and chg24 <= 0.0):
+                return None
+
         # Maker-safe cap strictly below best_ask
         if ask_p > 0 and limit_raw >= ask_p:
             limit_raw = max(prec, ask_p - prec)
@@ -384,7 +391,10 @@ class StrategyRouter:
         pair_bonus = float((learning.get("pair_adjustments") or {}).get(pair, 0.0))
         strat_bonus = float((learning.get("strategy_adjustments") or {}).get(strategy_name, 0.0))
         builtin_bonus = 5.0 if spec_override is None else 0.0
-        rank_score = (vol_idr / 1e9) * 0.4 + pullback * 2.0 + hist_wr * 20.0 - spread * 10.0 + boost_bonus + pair_bonus + strat_bonus + builtin_bonus
+        bluechip_bonus = 12.0 if tier == "TIER1_BLUECHIP" else 0.0
+        momentum_bonus = 8.0 if 0.5 <= chg24 <= 12.0 else 0.0
+        capped_pullback = min(max(0.0, pullback), 4.0) * 1.0
+        rank_score = (vol_idr / 1e9) * 0.4 + capped_pullback + hist_wr * 20.0 - spread * 10.0 + boost_bonus + pair_bonus + strat_bonus + builtin_bonus + bluechip_bonus + momentum_bonus
         return {
             "pair": pair,
             "asset": str(coin.get("base_asset") or pair.split("_")[0]),

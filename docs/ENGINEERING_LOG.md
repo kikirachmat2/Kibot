@@ -119,3 +119,14 @@ Persistent technical memory for financial logic traces, invariant proofs, backte
   - Added Hard SL dust guard (ratchets TP to min executable `>= Rp 10,150` if legacy micro position drops below `Rp 10,000`).
   - Added `CANCELLED_EXCHANGE` sync, actual `executedQty`/`price` fill sync, free-balance sell cap, and replaced silent `except: pass` with structured warnings.
   - Fixed `_write_portfolio_live_bus()` `open_orders` count, altcoin pricing in KPI/bus, and instant balance sync in `fast_satellite_exit_loop()`.
+
+## 2026-12-31 | KiBot: Anti-Dust Rp 20k Floor, 30% Concentrated Sizing, Anti-Falling-Knife Gate & Fix 404 Ratchet Loop
+- **Scope**: `core/satellite_swing.py`, `core/strategy_router.py`
+- **Root Cause & Logic Trace**:
+  1. `sl_safe_min_idr = 12_000` allowed `Rp 10.104` entries (`RIVER_IDR`) that fell to `Rp 8.972` (< `Rp 10.000` Indodax min), blocking Hard SL and trapping `ratchet_min_tp` in a 30s `HTTP 404 (-2013)` cancel loop.
+  2. `strategy_router.py` rewarded `pullback * 2.0` unboundedly, ranking crashing altcoins above uptrending bluechips (`BTC_IDR`).
+- **Fix/Change**:
+  - Raised `sl_safe_min_idr = max(20_000.0, round(exchange_min_idr / 0.80, 2))` and added 30% concentrated sizing for micro-equity (`< Rp 1.000.000`).
+  - Fixed `ratchet_min_tp` to skip already-ratcheted TP and clear stale `404/-2013` `tp_order_id` before placing clean Limit Sell (`>= Rp 10.150`).
+  - Added non-bluechip anti-falling-knife gate (`vol_idr >= 3B`, reject `chg24 < -5%` or `rpos < 0.08 & chg24 <= 0`), capped pullback bonus, and added `bluechip_bonus` + `momentum_bonus`.
+- **Verification Proof**: `py_compile`, `check_secrets.py`, `PYTHONPATH=. python3 -m pytest -q` (99/99 passed).
